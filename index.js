@@ -31,8 +31,9 @@ export function apply(ctx, config = {}) {
   const resolveWorkspace = createWorkspaceResolver({ home, library, limits })
   const routes = createRoutes({ library, filer, resolveWorkspace, cacheDir, limits })
 
-  // Warm from cache immediately; a cold install builds once in the background
-  // so plugin activation never blocks the host boot on a large log scan.
+  // Never wait on the index during activation: a cache loads immediately and
+  // a cold install builds in the background while reads and tools report
+  // state 'building' (the client re-fetches when the build settles).
   void library.init({ background: true }).catch(() => undefined)
 
   ctx.inject(['webServer'], (webCtx) => {

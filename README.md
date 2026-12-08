@@ -63,7 +63,7 @@ After installation, reload the page. If the plugin manager reports `restart-requ
 
 ### First run
 
-The first page load can take a few seconds while the host scans session logs; the tab shows an indexing state. The index is then cached under `$DSH_HOME/cache/dsh-file-library/`, and later starts load that cache immediately and rebuild in the background. A listing re-scans when the last scan is older than 30 seconds, and the ↻ button forces a re-scan, so a file sent after DSH started appears without restarting the host.
+The first page load no longer waits for the scan: the tab shows an indexing state while the host reads session logs in the background, then re-fetches when the index is ready. The index is cached under `$DSH_HOME/cache/dsh-file-library/`; later starts load that cache immediately and rebuild in the background. A listing older than `autoReindexMs` (30 seconds by default) starts a background re-scan without holding up the response — the tab updates once it settles. The ↻ button and `?refresh=1` still wait for a full re-scan, so a file sent after DSH started appears without restarting the host.
 
 ## Using it
 
@@ -131,8 +131,8 @@ The plugin is written to be safe on a host that is reachable through a browser, 
 ## Known limits
 
 - **User-sent files only.** Tool-generated images (for example PDF page renders) are deliberately not indexed; the library is about files *you* sent.
-- **Metadata can be stale.** A warm start serves the cache while the background rebuild runs. The refresh button re-reads the host; a file sent seconds ago may need one refresh.
-- **Bounded scan.** Defaults: 5,000 session logs, 32 MiB per log, 20,000 frames per log, 50,000 objects, scan depth 4. A log over the byte cap is skipped and counted in status/warnings rather than partially indexed. The index publishes its `coverage` (`truncated`, `sessionsSeen`, `sessionsFound`, `sessionsSkipped`, `logsTooBig`) and the tab shows a banner after a restart when the scan was cut short — the numbers travel in the cache, so a warm start still knows. A cold build is proportional to log volume: on the development machine's 730 logs / 148k frames it took about 9 seconds; the warm start from cache took about 4 ms.
+- **Metadata can be briefly stale.** A stale read serves the rows it has and starts a background rebuild; the tab shows “Updating…” and re-fetches when it finishes. A cold start serves an empty list with state `building` until the first scan lands. The refresh button still waits for a full re-scan.
+- **Bounded scan.** Defaults: 5,000 session logs, 32 MiB per log, 20,000 frames per log, 50,000 objects, scan depth 4, and a 30-second stale-index window (`autoReindexMs`). A log over the byte cap is skipped and counted in status/warnings rather than partially indexed. The index publishes its `coverage` (`truncated`, `sessionsSeen`, `sessionsFound`, `sessionsSkipped`, `logsTooBig`) and the tab shows a banner after a restart when the scan was cut short — the numbers travel in the cache, so a warm start still knows. A cold build is proportional to log volume: on the development machine's 730 logs / 148k frames it took about 9 seconds; the warm start from cache took about 4 ms.
 - **No PDF page thumbnails.** Rendering PDFs would need a native or heavy JS engine; PDFs and documents get generated type cards instead. Images use their original bytes, scaled by the browser. **Open** still shows a PDF in the browser's own viewer.
 - **`library_read` returns text, not images.** Images, PDFs, Office files and archives come back as metadata plus a hint, because the tool cannot hand a model image bytes without the attachment store's decode and capability gate. The agent gets pixels by filing a copy and calling `read_image`, or you get them straight from **Preview**.
 - **HTML and SVG files download.** As attachments they are never rendered in the GUI's origin (see the allowlist above), so open them in an editor instead of a preview tab.

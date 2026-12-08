@@ -345,3 +345,23 @@ test('a truncated scan shows the coverage banner, with counts when known', async
   })))
   assert.doesNotMatch(quiet, /data-dfl-coverage/)
 })
+
+test('a building index shows the indexing state, and a stale rebuild shows Updating', async () => {
+  const api = await loadClient()
+  const building = api.__internals.buildModel({
+    entries: [], refreshing: true, indexState: 'building', width: 700, now: NOW,
+  })
+  assert.equal(building.refreshing, true)
+  assert.equal(building.loading, true)
+  const coldHtml = serialize(api.__internals.buildView(building))
+  assert.match(coldHtml, /Indexing files…/)
+  assert.doesNotMatch(coldHtml, /data-dfl-empty-state="library-empty"/)
+
+  const stale = api.__internals.buildModel({
+    entries: [entry({})], refreshing: true, indexState: 'ready', width: 700, now: NOW,
+  })
+  assert.equal(stale.loading, false, 'existing rows stay visible during a background rebuild')
+  const staleHtml = serialize(api.__internals.buildView(stale))
+  assert.match(staleHtml, /Updating…/)
+  assert.match(staleHtml, /Q3 review\.pdf/)
+})

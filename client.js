@@ -244,7 +244,10 @@ window.__ModuleLoader__.load({
         searchRef: input.searchRef,
         selected: Array.isArray(input.selected) ? input.selected : [],
         active: Number.isFinite(input.active) ? Math.min(Math.max(0, input.active), Math.max(0, visible.length - 1)) : 0,
-        loading: input.loading === true,
+        refreshing: input.refreshing === true,
+        indexState: typeof input.indexState === 'string' ? input.indexState : null,
+        loading: input.loading === true || (entries.length === 0
+          && (input.refreshing === true || input.indexState === 'building')),
         error: input.error ?? null,
         toast: input.toast ?? null,
         filedCount: Number(input.filedCount) || 0,
@@ -477,6 +480,9 @@ window.__ModuleLoader__.load({
                 onClick: () => model.handlers.onImportCancel?.(),
               }, 'Cancel'))
             : null,
+          model.refreshing === true && model.entries.length > 0
+            ? h('span', { className: 'dfl-refreshing', role: 'status' }, 'Updating…')
+            : null,
           model.coverage?.truncated === true
             ? h('p', { className: 'dfl-coverage', 'data-dfl-coverage': 'truncated', role: 'status' },
               coverageText(model.coverage))
@@ -564,7 +570,7 @@ window.__ModuleLoader__.load({
       const info = props.useTabInfo()
       const sessionId = props.sessionId
       const [state, setState] = useState({
-        loading: true, error: null, entries: [], query: '', kind: 'all', view: 'grid',
+        loading: true, refreshing: false, indexState: null, error: null, entries: [], query: '', kind: 'all', view: 'grid',
         selected: [], active: 0, toast: null, filedCount: 0,
         scope: readScopePreference(sessionId), scopeFallback: null, totalAll: 0, coverage: null, foreignCount: 0,
         importOpen: false, importPath: '', importing: false,
@@ -576,9 +582,9 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null)
       const searchRef = useRef(null)
 
-      const load = useCallback(async scopeArg => {
+      const load = useCallback(async (scopeArg, options = {}) => {
         const asked = scopeArg === 'all' ? 'all' : 'workspace'
-        setState(current => ({ ...current, loading: true, error: null }))
+        if (options.silent !== true) setState(current => ({ ...current, loading: true, error: null }))
         try {
           let data
           let httpFallback = null
@@ -602,6 +608,8 @@ window.__ModuleLoader__.load({
           setState(current => ({
             ...current,
             loading: false,
+            refreshing: data.refreshing === true,
+            indexState: typeof data.state === 'string' ? data.state : null,
             error: null,
             entries,
             filedCount: Number(data.filedCount) || 0,
@@ -612,12 +620,15 @@ window.__ModuleLoader__.load({
             selected: current.selected.filter(sha => entries.some(entry => entry.sha256 === sha)),
             active: 0,
           }))
+          return data.refreshing === true
         } catch (error) {
           setState(current => ({
             ...current,
             loading: false,
+            refreshing: false,
             error: error instanceof Error ? error.message : String(error),
           }))
+          return false
         }
       }, [sessionId])
 
@@ -636,6 +647,27 @@ window.__ModuleLoader__.load({
       }, [load, state.scope])
 
       useEffect(() => { void load(state.scope) }, [load, state.scope])
+
+      // A stale read starts a background rebuild and returns the rows it has.
+      // Poll briefly until it settles; stop on unmount, never poll forever.
+      useEffect(() => {
+        if (state.refreshing !== true) return undefined
+        let stopped = false
+        let timer
+        let attempts = 0
+        const poll = async () => {
+          if (stopped || attempts >= 20) return
+          attempts += 1
+          try {
+            const still = await load(state.scope, { silent: true })
+            if (still === true && attempts < 20) timer = setTimeout(() => { void poll() }, 1000)
+          } catch {
+            // load() records the error and clears refreshing, so this loop ends.
+          }
+        }
+        timer = setTimeout(() => { void poll() }, 1000)
+        return () => { stopped = true; clearTimeout(timer) }
+      }, [state.refreshing, state.scope, load])
 
       useEffect(() => {
         const element = rootRef.current
@@ -754,6 +786,8 @@ window.__ModuleLoader__.load({
         selected: state.selected,
         active: state.active,
         loading: state.loading,
+        refreshing: state.refreshing,
+        indexState: state.indexState,
         error: state.error,
         toast: state.toast,
         filedCount: state.filedCount,
@@ -918,6 +952,7 @@ window.__ModuleLoader__.load({
 .dfl-open:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-label-primary,inherit)}
 .dfl-open[disabled]{opacity:.45;cursor:default}
 .dfl-coverage{margin:0;color:var(--dsw-alias-label-tertiary,inherit);font-size:11px;line-height:1.5}
+.dfl-refreshing{color:var(--dsw-alias-label-tertiary,inherit);font-size:11px}
 .dfl-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;min-height:100%;max-width:430px;margin:0 auto;padding:28px 20px;box-sizing:border-box}
 .dfl-empty-glyph{width:44px;height:44px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));font-size:20px}
 .dfl-empty h3{margin:2px 0 0;font-size:14px;font-weight:600}

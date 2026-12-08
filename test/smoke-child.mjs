@@ -9,6 +9,7 @@ import { createFiler } from '../lib/filing.js'
 import { createRoutes } from '../lib/routes.js'
 import { createWorkspaceResolver } from '../lib/sessions.js'
 import { DEFAULT_LIMITS } from '../lib/indexer.js'
+import { listenFetchSafe } from './helpers.mjs'
 
 const [home, workspace, sessionId] = process.argv.slice(2)
 if (home === undefined) throw new Error('missing home argument')
@@ -20,11 +21,7 @@ const resolveWorkspace = createWorkspaceResolver({ home, library })
 const routes = createRoutes({ library, filer, resolveWorkspace, cacheDir: `${home}/cache`, limits: DEFAULT_LIMITS })
 
 const server = createServer((req, res) => { void routes.handle(req, res) })
-await new Promise((resolve, reject) => {
-  server.once('error', reject)
-  server.listen(0, '127.0.0.1', resolve)
-})
-const port = server.address().port
+const port = await listenFetchSafe(server)
 const indexResponse = await fetch(`http://127.0.0.1:${port}/plugins/dsh-file-library/index?sessionId=${sessionId}`, {
   headers: { 'sec-fetch-site': 'same-origin' },
 })
