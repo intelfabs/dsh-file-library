@@ -6,7 +6,7 @@ A visible, searchable library of every file you have ever sent to DeepSeek Harne
 
 DSH keeps attachment bytes in a content-addressed store, but the original filename survives only inside old session logs. This plugin is the missing bridge: it reads those logs on the host, joins them to the attachment objects, and adds a **File library** tab to the right sidebar. You can see the PDF you sent three months ago, search it by name, file it into the current workspace, and drop `@library/<name>` into the composer.
 
-Version **0.2.5** · MIT · built and tested against **DeepSeek Harness 0.2.2-rc.3**.
+Version **0.3.0** · MIT · built and tested against **DeepSeek Harness 0.2.2-rc.3 and 0.3.0-rc.1**.
 
 ## What it does
 
@@ -55,7 +55,7 @@ dsh plugin --profile <name> add <path-or-tgz>
 Examples:
 
 ```sh
-dsh plugin --profile desktop add ./dsh-file-library-0.2.5.tgz
+dsh plugin --profile desktop add ./dsh-file-library-0.3.0.tgz
 dsh plugin --profile web add /opt/plugins/dsh-file-library
 ```
 
@@ -142,13 +142,13 @@ The plugin is written to be safe on a host that is reachable through a browser, 
 - **No full-text search.** Search covers metadata (name, type, extension, session title, tags), not document contents.
 - **Tags are local.** Tags live in each workspace's `library/.manifest.json`; they are not a global database.
 - **No per-user isolation beyond DSH's.** Anyone who can reach the DSH host and pass its own access controls sees the same attachment store the agent sees.
-- **Not a file tree, editor, git panel or upload replacement.** Those are separate plugins; v0.2.5 stays inside the scope above. A PDF that was only *referenced by path* (for example `@C:\reports\Q3.pdf`) was never uploaded, so it is not in the attachment store and cannot appear here — attach the file in a chat, or use **⤓ Import** with its absolute path, to add it.
+- **Not a file tree, editor, git panel or upload replacement.** Those are separate plugins; v0.3.0 stays inside the scope above. A PDF that was only *referenced by path* (for example `@C:\reports\Q3.pdf`) was never uploaded, so it is not in the attachment store and cannot appear here — attach the file in a chat, or use **⤓ Import** with its absolute path, to add it.
 - **Server-rendered layouts are tested offline.** The responsive panel is exercised at 768 px and in fullscreen by deterministic view tests and a real HTTP route suite; a live browser rendering check is listed in the development notes as manual verification.
 
 ## Compatibility
 
-- Built and tested against **DeepSeek Harness 0.2.2-rc.3** on Windows 11 x64 with Node 24.14.0.
-- Declared supported range: `>=0.2.2-rc.3 <0.3.0`. The plugin relies on the `sidebarRightTabs` / `sidebar.right.pane.tab` seats and the `slash/input-insert-text` composer event of that release line; a DSH minor release that changes those APIs will need a plugin update.
+- Built and tested against **DeepSeek Harness 0.2.2-rc.3 and 0.3.0-rc.1** on Windows 11 x64 with Node 24.14.0. All 71 offline tests pass against the current source; the 0.3.0 release widens the declared support range only — no functional code change was needed for 0.3.0.
+- Declared supported range: `>=0.2.2-rc.3 <0.4.0-0` (`engines.dsh`). Verified present in 0.3.0-rc.1: the `sidebarRightTabs` / `sidebar.right.pane.tab` seats, the `slash/input-insert-text` composer event (`InsertTextRequest` / `TokenSpan`), `sessions.scope()` and `conversation.input.for()`, `webServer.register({ kind: 'prefix' })` and `ctx.tools.register()`, the `__ModuleLoader__.load` client contract, the `session.v4.jsonl.zstd` log format and both attachment stores. A later DSH minor release that changes those APIs will need a plugin update.
 - Runs on any OS Node runs on. No native module, no build step at install time, no desktop environment.
 
 ## Uninstall and rollback

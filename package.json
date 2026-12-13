@@ -1,6 +1,6 @@
 {
   "name": "dsh-file-library",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "private": false,
   "description": "A searchable library of every file ever sent to DeepSeek Harness, with one-click filing into the session workspace and reuse in any chat.",
   "license": "MIT",
@@ -43,7 +43,8 @@
     "url": "https://github.com/intelfabs/dsh-file-library/issues"
   },
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.15.0",
+    "dsh": ">=0.2.2-rc.3 <0.4.0-0"
   },
   "scripts": {
     "test": "node --test test/index.test.mjs test/async-index.test.mjs test/filing.test.mjs test/routes.test.mjs test/client.test.mjs test/tools.test.mjs test/host-smoke.test.mjs test/plugin.test.mjs",

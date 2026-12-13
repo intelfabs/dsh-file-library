@@ -51,4 +51,4 @@ A session id is resolved to a workspace by the host from its own session header,
 
 ## Compatibility
 
-Built and tested against DeepSeek Harness 0.2.2-rc.3; declared range `>=0.2.2-rc.3 <0.3.0`. Pure JavaScript, no native modules, no desktop helpers and no build step at install time.
+Built and tested against DeepSeek Harness 0.2.2-rc.3 and 0.3.0-rc.1; declared range `>=0.2.2-rc.3 <0.4.0-0`. Verified in 0.3.0-rc.1: sidebar tab seats, composer insert event, prefix routes, tool registration, client module loader and the v4 session-log/attachment formats. Pure JavaScript, no native modules, no desktop helpers and no build step at install time.
