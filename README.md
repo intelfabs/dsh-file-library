@@ -6,7 +6,7 @@ A visible, searchable library of every file you have ever sent to DeepSeek Harne
 
 DSH keeps attachment bytes in a content-addressed store, but the original filename survives only inside old session logs. This plugin is the missing bridge: it reads those logs on the host, joins them to the attachment objects, and adds a **File library** tab to the right sidebar. You can see the PDF you sent three months ago, search it by name, file it into the current workspace, and drop `@library/<name>` into the composer.
 
-Version **0.4.0** · MIT · built and tested against **DeepSeek Harness 0.2.2-rc.3, 0.3.0-rc.1 and 0.3.0-rc.3**.
+Version **0.5.0** · MIT · built and tested against **DeepSeek Harness 0.2.2-rc.3, 0.3.0-rc.1 and 0.3.0-rc.3**.
 
 ## What it does
 
@@ -57,7 +57,7 @@ dsh plugin --profile <name> add <path-or-tgz>
 Examples:
 
 ```sh
-dsh plugin --profile desktop add ./dsh-file-library-0.4.0.tgz
+dsh plugin --profile desktop add ./dsh-file-library-0.5.0.tgz
 dsh plugin --profile web add /opt/plugins/dsh-file-library
 ```
 
@@ -151,12 +151,12 @@ The plugin is written to be safe on a host that is reachable through a browser, 
 - **Tags are local.** Tags live in each workspace's `library/.manifest.json`; they are not a global database.
 - **Pins are host-wide, not per-account.** There is one pin list per DSH home, shared by every chat, browser and account allowed to reach that host. Pinning does not prevent attachment cleanup, so a pinned file whose bytes disappear is still marked `Missing`.
 - **No per-user isolation beyond DSH's.** Anyone who can reach the DSH host and pass its own access controls sees the same attachment store the agent sees.
-- **Not a file tree, editor, git panel or upload replacement.** Those are separate plugins; v0.4.0 stays inside the scope above. A PDF that was only *referenced by path* (for example `@C:\reports\Q3.pdf`) was never uploaded, so it is not in the attachment store and cannot appear here — attach the file in a chat, or use **⤓ Import** with its absolute path, to add it.
+- **Not a file tree, editor, git panel or upload replacement.** Those are separate plugins; v0.5.0 stays inside the scope above. A PDF that was only *referenced by path* (for example `@C:\reports\Q3.pdf`) was never uploaded, so it is not in the attachment store and cannot appear here — attach the file in a chat, or use **⤓ Import** with its absolute path, to add it.
 - **Server-rendered layouts are tested offline.** The responsive panel is exercised at 768 px and in fullscreen by deterministic view tests and a real HTTP route suite; a live browser rendering check is listed in the development notes as manual verification.
 
 ## Compatibility
 
-- Built and tested against **DeepSeek Harness 0.2.2-rc.3, 0.3.0-rc.1 and 0.3.0-rc.3** on Windows 11 x64. All 91 offline tests pass against the current source on both Node 24.14.0 and the harness-bundled Node 24.22.3; the 0.3.0 release widened the declared support range only, 0.4.0 adds the pin shelf, and the PDF cover previews add offline scheduler/route tests plus a live browser check. In an isolated **0.3.0-rc.3** web-profile host, the File library rendered the real first page of `Scaling the Supply Peak.pdf` at 480×360, kept the thumbnail ready with no extra PDF or PDF.js fetch when switching Grid → List → Grid, left a malformed PDF on its type card, and made no request for PDF.js before the library was opened. The earlier **0.3.0-rc.3** desktop check pinned an existing PDF, reopened the library from a fresh mount with the pin still present, and inserted its quoted `@"library/…"` reference into the composer without sending a message.
+- Built and tested against **DeepSeek Harness 0.2.2-rc.3, 0.3.0-rc.1 and 0.3.0-rc.3** on Windows 11 x64. All 91 offline tests pass against the current source on both Node 24.14.0 and the harness-bundled Node 24.22.3; the 0.3.0 release widened the declared support range only, 0.4.0 adds the pin shelf, and 0.5.0 adds the PDF cover previews with offline scheduler/route tests plus a live browser check. In an isolated **0.3.0-rc.3** web-profile host, the File library rendered the real first page of `Scaling the Supply Peak.pdf` at 480×360, kept the thumbnail ready with no extra PDF or PDF.js fetch when switching Grid → List → Grid, left a malformed PDF on its type card, and made no request for PDF.js before the library was opened. The earlier **0.3.0-rc.3** desktop check pinned an existing PDF, reopened the library from a fresh mount with the pin still present, and inserted its quoted `@"library/…"` reference into the composer without sending a message.
 - Declared supported range: `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0` (`engines.dsh`) — 0.2.2-rc.3 through 0.2.x, plus 0.3.0-rc.1 and later 0.3.x releases; 0.4.0 prereleases and stable are excluded. The explicit 0.3 clause is required because standard semver does not admit `0.3.0-rc.*` into a range that only names prereleases on other version tuples. Verified present in 0.3.0-rc.1: the `sidebarRightTabs` / `sidebar.right.pane.tab` seats, the `slash/input-insert-text` composer event (`InsertTextRequest` / `TokenSpan`), `sessions.scope()` and `conversation.input.for()`, `webServer.register({ kind: 'prefix' })` and `ctx.tools.register()`, the `__ModuleLoader__.load` client contract, the `session.v4.jsonl.zstd` log format and both attachment stores. Pin persistence and composer reuse were rechecked live on 0.3.0-rc.3. A later DSH minor release that changes those APIs will need a plugin update.
 - Runs on any OS Node runs on. No native module, no build step at install time, no desktop environment. PDF cover previews ship their pinned browser runtime under `lib/vendor/pdfjs` (about 4.9 MB unpacked, loaded lazily by the browser) rather than using a host renderer.
 

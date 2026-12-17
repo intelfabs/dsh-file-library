@@ -2,7 +2,7 @@
 
 All notable changes to `dsh-file-library` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-17
 
 ### Added
 
@@ -17,7 +17,7 @@ All notable changes to `dsh-file-library` are documented here. The format follow
 
 ### Verified
 
-- Windows 11 x64: 91 offline tests pass on system Node 24.14.0; no native module or install-time build was added.
+- Windows 11 x64: 91 offline tests pass on both system Node 24.14.0 and the harness-bundled Node 24.22.3; no native module or install-time build was added.
 - Isolated DeepSeek Harness 0.3.0-rc.3 web-profile host driven in headless Edge (Chromium): opening File library requested the same-origin PDF.js scripts only then; `Scaling the Supply Peak.pdf` rendered at 480×360 as WebP; Grid → List → Grid remounts added zero PDF/PDF.js requests and kept the cached image; a malformed PDF stayed on the PDF type card; no runtime errors were logged. The renderer was also tested under the host's `script-src 'self'` CSP.
 
 ## [0.4.0] - 2026-12-17
@@ -58,6 +58,7 @@ All notable changes to `dsh-file-library` are documented here. The format follow
 
 - DeepSeek Harness 0.3.0-rc.1 (Windows 11 x64, Node 24.14.0): all 71 offline tests pass; the plugin composes into a 0.3.0 profile with no compatibility warning. No functional code change was required for 0.3.0.
 
+[0.5.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.5.0
 [0.4.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.4.0
 [0.3.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.3.0
 
