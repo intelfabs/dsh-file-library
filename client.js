@@ -17,6 +17,18 @@ window.__ModuleLoader__.load({
     const ID = 'dsh-file-library'
     const KIND = 'library'
     const ROUTE = '/plugins/dsh-file-library'
+    // The browser build is vendored under lib/vendor/pdfjs and served by the
+    // host half. Keep this version in step with PDFJS_VERSION in lib/routes.js.
+    const PDFJS_VERSION = '6.5.438'
+    const PDF_THUMB_WIDTH = 480
+    const PDF_THUMB_HEIGHT = 360
+    const PDF_THUMB_PADDING = 18
+    const PDF_THUMB_BACKDROP = '#ececea'
+    const PDF_THUMB_MAX_SOURCE_BYTES = 32 * 1024 * 1024
+    const PDF_THUMB_CACHE_ENTRIES = 24
+    const PDF_THUMB_CACHE_BYTES = 12 * 1024 * 1024
+    const PDF_THUMB_CONCURRENCY = 2
+    const PDF_THUMB_RENDER_TIMEOUT_MS = 15 * 1000
     const KINDS = ['all', 'pdf', 'image', 'doc', 'xlsx', 'zip', 'other']
     const KIND_LABEL = {
       all: 'All', pdf: 'PDF', image: 'Images', doc: 'Docs', xlsx: 'Sheets', zip: 'Archives', other: 'Other',
@@ -195,6 +207,366 @@ window.__ModuleLoader__.load({
       return apiUrl(`object/${sha}`)
     }
 
+    /* ----------------------------------------------------------- PDF thumbs -- */
+
+    function absoluteBrowserUrl(path) {
+      if (typeof document === 'undefined' || typeof document.baseURI !== 'string') return path
+      try {
+        return new URL(path, document.baseURI).href
+      } catch {
+        return path
+      }
+    }
+
+    function absoluteAppUrl(relative) {
+      return absoluteBrowserUrl(apiUrl(relative))
+    }
+
+    function pdfjsAssetUrl(file) {
+      return absoluteAppUrl(`vendor/pdfjs/${PDFJS_VERSION}/${file}`)
+    }
+
+    let pdfjsModulePromise = null
+
+    /**
+     * PDF.js is fetched on demand, only after a PDF card is actually near the
+     * viewport. It stays a same-origin asset; nothing is loaded from a CDN.
+     */
+    function loadPdfJs() {
+      if (pdfjsModulePromise !== null) return pdfjsModulePromise
+      const loading = import(pdfjsAssetUrl('pdf.min.mjs')).then(module => {
+        module.GlobalWorkerOptions.workerSrc = pdfjsAssetUrl('pdf.worker.min.mjs')
+        return module
+      }).catch(error => {
+        if (pdfjsModulePromise === loading) pdfjsModulePromise = null
+        throw error
+      })
+      pdfjsModulePromise = loading
+      return loading
+    }
+
+    function pdfThumbnailAbortError() {
+      const error = new Error('PDF thumbnail cancelled')
+      error.name = 'AbortError'
+      return error
+    }
+
+    function releaseCanvas(canvas) {
+      if (canvas !== null && canvas !== undefined) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    }
+
+    /**
+     * Render page 1 into a small opaque WebP. The page is fitted, uncropped,
+     * onto a neutral 4:3 backdrop so the same image works in both the grid and
+     * the compact list row. Every PDF.js allocation is released before the
+     * Blob is returned; only the encoded thumbnail is cached by the caller.
+     */
+    async function renderPdfThumbnail(sha, signal) {
+      if (signal.aborted) throw pdfThumbnailAbortError()
+      const pdfjs = await loadPdfJs()
+      if (signal.aborted) throw pdfThumbnailAbortError()
+      const assets = pdfjsAssetUrl('')
+      const loadingTask = pdfjs.getDocument({
+        url: absoluteBrowserUrl(objectUrl(sha)),
+        cMapUrl: `${assets}cmaps/`,
+        cMapPacked: true,
+        standardFontDataUrl: `${assets}standard_fonts/`,
+        wasmUrl: `${assets}wasm/`,
+        iccUrl: `${assets}iccs/`,
+        rangeChunkSize: 256 * 1024,
+        disableAutoFetch: true,
+        disableStream: false,
+        isEvalSupported: false,
+        enableXfa: false,
+        verbosity: 0,
+      })
+      let renderTask = null
+      let pageCanvas = null
+      let outputCanvas = null
+      let destroyed = false
+      const destroyLoadingTask = () => {
+        if (destroyed) return undefined
+        destroyed = true
+        try {
+          const pending = loadingTask.destroy()
+          return pending && typeof pending.catch === 'function' ? pending.catch(() => undefined) : pending
+        } catch {
+          return undefined
+        }
+      }
+      const onAbort = () => {
+        if (renderTask !== null) {
+          try { renderTask.cancel() } catch { /* already settled */ }
+        }
+        void destroyLoadingTask()
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        const documentProxy = await loadingTask.promise
+        if (signal.aborted) throw pdfThumbnailAbortError()
+        const page = await documentProxy.getPage(1)
+        if (signal.aborted) throw pdfThumbnailAbortError()
+        const unscaled = page.getViewport({ scale: 1 })
+        if (!(unscaled.width > 0) || !(unscaled.height > 0)) throw new Error('the PDF page has no drawable area')
+        const contentWidth = PDF_THUMB_WIDTH - PDF_THUMB_PADDING * 2
+        const contentHeight = PDF_THUMB_HEIGHT - PDF_THUMB_PADDING * 2
+        const scale = Math.min(contentWidth / unscaled.width, contentHeight / unscaled.height)
+        const viewport = page.getViewport({ scale })
+        const pageWidth = Math.max(1, Math.ceil(viewport.width))
+        const pageHeight = Math.max(1, Math.ceil(viewport.height))
+        pageCanvas = document.createElement('canvas')
+        pageCanvas.width = pageWidth
+        pageCanvas.height = pageHeight
+        const pageContext = pageCanvas.getContext('2d', { alpha: false })
+        if (pageContext === null) throw new Error('2D canvas is unavailable')
+        renderTask = page.render({ canvasContext: pageContext, viewport, background: '#ffffff' })
+        const activeRender = renderTask
+        try {
+          await activeRender.promise
+        } finally {
+          if (renderTask === activeRender) renderTask = null
+        }
+        if (signal.aborted) throw pdfThumbnailAbortError()
+        outputCanvas = document.createElement('canvas')
+        outputCanvas.width = PDF_THUMB_WIDTH
+        outputCanvas.height = PDF_THUMB_HEIGHT
+        const context = outputCanvas.getContext('2d')
+        if (context === null) throw new Error('2D canvas is unavailable')
+        context.fillStyle = PDF_THUMB_BACKDROP
+        context.fillRect(0, 0, PDF_THUMB_WIDTH, PDF_THUMB_HEIGHT)
+        const x = Math.round((PDF_THUMB_WIDTH - pageWidth) / 2)
+        const y = Math.round((PDF_THUMB_HEIGHT - pageHeight) / 2)
+        context.save()
+        context.shadowColor = 'rgba(15, 23, 42, 0.22)'
+        context.shadowBlur = 10
+        context.shadowOffsetY = 2
+        context.fillStyle = '#ffffff'
+        context.fillRect(x, y, pageWidth, pageHeight)
+        context.restore()
+        context.drawImage(pageCanvas, x, y, pageWidth, pageHeight)
+        const blob = await new Promise((resolve, reject) => {
+          outputCanvas.toBlob(result => {
+            if (result === null) reject(new Error('the PDF thumbnail could not be encoded'))
+            else resolve(result)
+          }, 'image/webp', 0.82)
+        })
+        if (signal.aborted) throw pdfThumbnailAbortError()
+        return blob
+      } catch (error) {
+        if (signal.aborted) throw pdfThumbnailAbortError()
+        throw error
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+        if (renderTask !== null) {
+          try { renderTask.cancel() } catch { /* already settled */ }
+          renderTask = null
+        }
+        releaseCanvas(pageCanvas)
+        releaseCanvas(outputCanvas)
+        await destroyLoadingTask()
+      }
+    }
+
+    /**
+     * Whether an index row is eligible for an on-demand page thumbnail. Large
+     * PDFs and missing objects keep the instant type-card fallback.
+     */
+    function canRenderPdfThumbnail(entry) {
+      if (entry === null || typeof entry !== 'object') return false
+      if (entry.kind !== 'pdf' || entry.state === 'missing') return false
+      if (typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) return false
+      const bytes = Number(entry.bytes)
+      return Number.isFinite(bytes) && bytes >= 0 && bytes <= PDF_THUMB_MAX_SOURCE_BYTES
+    }
+
+    /**
+     * DOM-free scheduler and bounded LRU used by the PDF cards. It renders at
+     * most `concurrency` thumbnails at a time, shares one job per SHA, keeps
+     * only finished Blob URLs, and aborts work whose last card unmounted.
+     * Injected renderer/URL hooks keep it testable under plain Node.
+     */
+    function createPdfThumbnailLoader(options = {}) {
+      if (typeof options.render !== 'function') throw new TypeError('render must be a function')
+      const render = options.render
+      const maxEntries = Math.max(1, Math.trunc(Number(options.maxEntries) || PDF_THUMB_CACHE_ENTRIES))
+      const maxBytes = Math.max(1, Math.trunc(Number(options.maxBytes) || PDF_THUMB_CACHE_BYTES))
+      const maxConcurrency = Math.max(1, Math.trunc(Number(options.concurrency) || PDF_THUMB_CONCURRENCY))
+      const timeoutMs = Math.max(1, Math.trunc(Number(options.timeoutMs) || PDF_THUMB_RENDER_TIMEOUT_MS))
+      const makeUrl = typeof options.createObjectURL === 'function'
+        ? options.createObjectURL
+        : blob => URL.createObjectURL(blob)
+      const revoke = typeof options.revokeObjectURL === 'function'
+        ? options.revokeObjectURL
+        : url => URL.revokeObjectURL(url)
+      const cached = new Map()
+      let cachedBytes = 0
+      const failed = new Set()
+      const jobs = new Map()
+      const queue = []
+      let active = 0
+
+      function stateFor(job) {
+        return { status: job.state === 'running' ? 'rendering' : 'queued' }
+      }
+
+      function notify(job, state) {
+        for (const listener of [...job.listeners]) {
+          try {
+            listener(state)
+          } catch {
+            // One unmounted view must not stop other subscribers or the queue.
+          }
+        }
+      }
+
+      function remember(sha, blob) {
+        const size = blob !== null && blob !== undefined && Number.isFinite(Number(blob.size))
+          ? Math.max(0, Number(blob.size)) : 0
+        if (size > maxBytes) throw new Error('the PDF thumbnail exceeds the cache budget')
+        const url = makeUrl(blob)
+        const previous = cached.get(sha)
+        if (previous !== undefined) {
+          cached.delete(sha)
+          cachedBytes -= previous.bytes
+          try { revoke(previous.url) } catch { /* stale URL */ }
+        }
+        cached.set(sha, { url, bytes: size })
+        cachedBytes += size
+        while (cached.size > maxEntries || cachedBytes > maxBytes) {
+          const oldest = cached.entries().next().value
+          if (oldest === undefined) break
+          cached.delete(oldest[0])
+          cachedBytes -= oldest[1].bytes
+          try { revoke(oldest[1].url) } catch { /* stale URL */ }
+        }
+        return url
+      }
+
+      function peek(sha) {
+        const hit = cached.get(sha)
+        if (hit !== undefined) {
+          // Reading a card refreshes its place in the LRU.
+          cached.delete(sha)
+          cached.set(sha, hit)
+          return { status: 'ready', url: hit.url }
+        }
+        if (failed.has(sha)) return { status: 'failed' }
+        const job = jobs.get(sha)
+        if (job !== undefined && !job.canceled) return stateFor(job)
+        return { status: 'idle' }
+      }
+
+      function finish(job, ok, value) {
+        if (job.settled) return
+        job.settled = true
+        if (job.timer !== null) {
+          clearTimeout(job.timer)
+          job.timer = null
+        }
+        active = Math.max(0, active - 1)
+        if (jobs.get(job.sha) === job) jobs.delete(job.sha)
+        if (!job.canceled) {
+          let state
+          if (ok) {
+            try {
+              state = { status: 'ready', url: remember(job.sha, value) }
+            } catch {
+              failed.add(job.sha)
+              state = { status: 'failed' }
+            }
+          } else {
+            // A damaged, password-protected or unsupported PDF stays a type
+            // card until the page is reloaded; do not retry on every render.
+            failed.add(job.sha)
+            state = { status: 'failed' }
+          }
+          notify(job, state)
+        }
+        pump()
+      }
+
+      function pump() {
+        while (active < maxConcurrency && queue.length > 0) {
+          const job = queue.shift()
+          if (job.canceled || job.state !== 'queued' || jobs.get(job.sha) !== job) continue
+          job.state = 'running'
+          job.controller = new AbortController()
+          job.timer = setTimeout(() => {
+            if (job.settled) return
+            try { job.controller.abort() } catch { /* ignore */ }
+            finish(job, false)
+          }, timeoutMs)
+          active += 1
+          notify(job, stateFor(job))
+          let pending
+          try {
+            pending = Promise.resolve(render(job.sha, job.controller.signal))
+          } catch (error) {
+            pending = Promise.reject(error)
+          }
+          pending.then(value => finish(job, true, value), () => finish(job, false))
+        }
+      }
+
+      function subscribe(sha, listener) {
+        if (typeof listener !== 'function') throw new TypeError('listener must be a function')
+        const hit = peek(sha)
+        if (hit.status === 'ready' || hit.status === 'failed') {
+          listener(hit)
+          return () => undefined
+        }
+        let job = jobs.get(sha)
+        if (job === undefined || job.canceled) {
+          job = {
+            sha, state: 'queued', listeners: new Set(), canceled: false, controller: null,
+            timer: null, settled: false,
+          }
+          jobs.set(sha, job)
+          queue.push(job)
+        }
+        job.listeners.add(listener)
+        listener(stateFor(job))
+        if (job.state === 'queued') pump()
+        let subscribed = true
+        return () => {
+          if (!subscribed) return
+          subscribed = false
+          job.listeners.delete(listener)
+          if (job.listeners.size > 0 || job.canceled || jobs.get(sha) !== job) return
+          job.canceled = true
+          if (job.state === 'queued') {
+            jobs.delete(sha)
+          } else if (job.controller !== null) {
+            try { job.controller.abort() } catch { /* ignore */ }
+          }
+        }
+      }
+
+      function stats() {
+        return {
+          entries: cached.size,
+          bytes: cachedBytes,
+          active,
+          queued: queue.filter(job => !job.canceled && job.state === 'queued' && jobs.get(job.sha) === job).length,
+          failed: failed.size,
+          shas: [...cached.keys()],
+        }
+      }
+
+      return { peek, subscribe, stats }
+    }
+
+    let pdfThumbnailLoader = null
+    function getPdfThumbnailLoader() {
+      if (pdfThumbnailLoader === null) {
+        pdfThumbnailLoader = createPdfThumbnailLoader({ render: renderPdfThumbnail })
+      }
+      return pdfThumbnailLoader
+    }
+
     /** Banner text for a scan that stopped before every session. */
     function coverageText(coverage) {
       const value = coverage ?? {}
@@ -280,6 +652,94 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    /** Markup for a PDF card in each thumbnail state; exported for layout tests. */
+    function pdfThumbnailView(entry, state, options = {}) {
+      const view = state ?? { status: 'idle' }
+      const status = typeof view.status === 'string' ? view.status : 'idle'
+      const fallback = h('span', { className: 'dfl-thumb-fallback', 'aria-hidden': 'true' },
+        h('span', { className: 'dfl-type' }, (entry.ext || 'pdf').toUpperCase().slice(0, 5)))
+      return h('span', {
+        className: `dfl-thumb dfl-thumb-pdf${status === 'ready' ? ' is-ready' : ''}`,
+        ref: options.ref,
+        'data-dfl-thumb-state': status,
+      },
+        fallback,
+        status === 'ready' && typeof view.url === 'string'
+          ? h('img', {
+            className: 'dfl-thumb-img dfl-pdf-thumb-img',
+            src: view.url,
+            alt: '',
+            decoding: 'async',
+            draggable: false,
+            'data-dfl-pdf-thumbnail': entry.sha256,
+            onError: options.onError,
+          })
+          : null)
+    }
+
+    /**
+     * One PDF card's thumbnail. The observer is rooted at the library's own
+     * scroll container, so PDF.js only sees cards that are actually near view;
+     * moving the card offscreen before it renders releases its queued/active job.
+     */
+    function PdfThumb({ entry }) {
+      const sha = entry.sha256
+      const loader = getPdfThumbnailLoader()
+      const [view, setView] = useState(canRenderPdfThumbnail(entry) ? loader.peek(sha) : { status: 'unsupported' })
+      const holderRef = useRef(null)
+
+      useEffect(() => {
+        if (!canRenderPdfThumbnail(entry)) {
+          setView({ status: 'unsupported' })
+          return undefined
+        }
+        let unsubscribe = null
+        let observer = null
+        const begin = () => {
+          if (unsubscribe !== null) return
+          unsubscribe = loader.subscribe(sha, next => setView(next))
+        }
+        const target = holderRef.current
+        if (target === null || typeof IntersectionObserver === 'undefined') {
+          begin()
+          return () => {
+            if (unsubscribe !== null) {
+              unsubscribe()
+              unsubscribe = null
+            }
+          }
+        }
+        observer = new IntersectionObserver(records => {
+          if (!records.some(record => record.isIntersecting)) return
+          if (observer !== null) observer.disconnect()
+          observer = null
+          begin()
+        }, {
+          root: typeof target.closest === 'function' ? target.closest('.dfl-scroll') : null,
+          rootMargin: '120px 0px',
+          threshold: 0.01,
+        })
+        observer.observe(target)
+        return () => {
+          if (observer !== null) observer.disconnect()
+          observer = null
+          if (unsubscribe !== null) {
+            unsubscribe()
+            unsubscribe = null
+          }
+        }
+      }, [loader, sha, entry.kind, entry.state, entry.bytes])
+
+      return pdfThumbnailView(entry, view, {
+        ref: holderRef,
+        onError: event => {
+          const image = event?.currentTarget
+          if (image) image.style.display = 'none'
+          setView({ status: 'failed' })
+        },
+      })
+    }
+
     /** Pure view model; exported for DOM-free layout tests. */
     function buildModel(input) {
       const entries = Array.isArray(input.entries) ? input.entries : []
@@ -337,6 +797,7 @@ window.__ModuleLoader__.load({
     function thumb(entry, model) {
       const fallback = h('span', { className: 'dfl-thumb-fallback', 'aria-hidden': 'true' },
         h('span', { className: 'dfl-type' }, (entry.ext || 'file').toUpperCase().slice(0, 5)))
+      if (entry.kind === 'pdf') return h(PdfThumb, { entry })
       if (entry.kind !== 'image') return h('span', { className: 'dfl-thumb' }, fallback)
       return h('span', { className: 'dfl-thumb' },
         fallback,
@@ -1258,6 +1719,19 @@ window.__ModuleLoader__.load({
       indexQuery,
       coverageText,
       objectUrl,
+      pdfjsAssetUrl,
+      renderPdfThumbnail,
+      createPdfThumbnailLoader,
+      canRenderPdfThumbnail,
+      pdfThumbnailView,
+      PDFJS_VERSION,
+      PDF_THUMB_WIDTH,
+      PDF_THUMB_HEIGHT,
+      PDF_THUMB_MAX_SOURCE_BYTES,
+      PDF_THUMB_CACHE_ENTRIES,
+      PDF_THUMB_CACHE_BYTES,
+      PDF_THUMB_CONCURRENCY,
+      PDF_THUMB_RENDER_TIMEOUT_MS,
       readScopePreference,
       saveScopePreference,
       scopeStorageKey,

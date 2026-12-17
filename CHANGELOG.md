@@ -2,6 +2,24 @@
 
 All notable changes to `dsh-file-library` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Lazy PDF cover thumbnails.** PDF cards render their first page to a 480×360 WebP preview on a neutral 4:3 backdrop, in both grid and list views. PDF.js 6.5.438 is vendored under `lib/vendor/pdfjs` (browser build, worker, CMaps, standard fonts and optional codec/ICC assets; licence files included) and served from a versioned, same-origin allowlist route. It is dynamically imported only when a PDF card approaches the `.dfl-scroll` viewport, never from a CDN and never at install time.
+- **Bounded browser scheduler and cache.** PDF jobs deduplicate by SHA, run at most two at a time, release page/document/worker resources after encoding, and are cancelled/aborted when the last subscribed card unmounts. Finished Blob URLs live in a 24-entry / 12 MiB LRU with revocation on eviction, reused across filter and Grid/List remounts. Sources over 32 MiB, renders over 15 seconds, damaged or encrypted PDFs stay on the existing type card without retry loops; the fallback remains visible underneath until an image is ready.
+- **PDF thumbnail test coverage.** Offline tests cover the versioned asset route (MIME types, ETag/304, HEAD, allowlist, cross-site and method refusal), fallback/ready markup, source eligibility, concurrency and queueing, duplicate subscribers, cache reuse, negative caching, LRU eviction by count and bytes with URL revocation, queued/running cancellation, oversized output and render timeouts.
+
+### Changed
+
+- The File library's PDF cards no longer stay permanently on a text-only placeholder. The original `/object/<sha>` route, its Range support and the **Open/Preview** action are unchanged; image thumbnails and `/thumb/<sha>` stay on their existing path.
+- README, `docs/DETAIL.md` and the vendored runtime's notes document the assets, memory-only cache, caps, fallback behaviour and update procedure.
+
+### Verified
+
+- Windows 11 x64: 91 offline tests pass on system Node 24.14.0; no native module or install-time build was added.
+- Isolated DeepSeek Harness 0.3.0-rc.3 web-profile host driven in headless Edge (Chromium): opening File library requested the same-origin PDF.js scripts only then; `Scaling the Supply Peak.pdf` rendered at 480×360 as WebP; Grid → List → Grid remounts added zero PDF/PDF.js requests and kept the cached image; a malformed PDF stayed on the PDF type card; no runtime errors were logged. The renderer was also tested under the host's `script-src 'self'` CSP.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

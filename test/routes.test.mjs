@@ -4,7 +4,7 @@ import { join, sep } from 'node:path'
 import test from 'node:test'
 import { createFiler } from '../lib/filing.js'
 import { createLibrary } from '../lib/library.js'
-import { createRoutes } from '../lib/routes.js'
+import { createRoutes, PDFJS_VERSION } from '../lib/routes.js'
 import { createWorkspaceResolver } from '../lib/sessions.js'
 import { createToolDefinitions } from '../lib/tools.js'
 import { DEFAULT_LIMITS } from '../lib/indexer.js'
@@ -713,6 +713,85 @@ test('/index publishes the scan coverage and a per-row state', async () => {
     const aOnly = a.entries.find(entry => entry.sha256 === ctx.aOnly.sha)
     assert.equal(aOnly.state, 'in-workspace')
     assert.equal(aOnly.inWorkspace, true)
+  } finally {
+    await ctx.server.close()
+    await cleanup(ctx.home)
+  }
+})
+
+test('the vendored PDF.js runtime is served same-origin, cacheable and versioned', async () => {
+  const ctx = await setup()
+  const base = `/plugins/dsh-file-library/vendor/pdfjs/${PDFJS_VERSION}`
+  try {
+    const version = (await readFile(new URL('../lib/vendor/pdfjs/VERSION', import.meta.url), 'utf8')).trim()
+    assert.equal(PDFJS_VERSION, version)
+
+    const main = await get(ctx.server, `${base}/pdf.min.mjs`)
+    assert.equal(main.status, 200)
+    assert.equal(main.headers.get('content-type'), 'text/javascript; charset=utf-8')
+    assert.equal(main.headers.get('x-content-type-options'), 'nosniff')
+    assert.match(main.headers.get('cache-control'), /immutable/)
+    const mainBytes = Buffer.from(await main.arrayBuffer())
+    assert.equal(mainBytes.length, (await stat(new URL('../lib/vendor/pdfjs/pdf.min.mjs', import.meta.url))).size)
+    assert.match(mainBytes.toString('utf8', 0, 400), /Apache License/)
+    const etag = main.headers.get('etag')
+    assert.match(etag, /^"pdfjs-/)
+
+    const cached = await get(ctx.server, `${base}/pdf.min.mjs`, { 'if-none-match': etag })
+    assert.equal(cached.status, 304)
+    assert.equal((await cached.arrayBuffer()).byteLength, 0)
+
+    const head = await fetch(ctx.server.url(`${base}/pdf.worker.min.mjs`), {
+      method: 'HEAD', headers: { 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(head.status, 200)
+    assert.equal(head.headers.get('content-type'), 'text/javascript; charset=utf-8')
+    assert.equal(Number(head.headers.get('content-length')), (await stat(new URL('../lib/vendor/pdfjs/pdf.worker.min.mjs', import.meta.url))).size)
+    assert.equal((await head.arrayBuffer()).byteLength, 0)
+
+    const wasm = await get(ctx.server, `${base}/wasm/openjpeg.wasm`)
+    assert.equal(wasm.status, 200)
+    assert.equal(wasm.headers.get('content-type'), 'application/wasm')
+    assert.deepEqual([...Buffer.from(await wasm.arrayBuffer()).subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d])
+
+    const cmap = await get(ctx.server, `${base}/cmaps/UniGB-UCS2-H.bcmap`)
+    assert.equal(cmap.headers.get('content-type'), 'application/octet-stream')
+    assert.ok((await cmap.arrayBuffer()).byteLength > 0)
+    const font = await get(ctx.server, `${base}/standard_fonts/LiberationSans-Regular.ttf`)
+    assert.equal(font.headers.get('content-type'), 'font/ttf')
+    assert.ok((await font.arrayBuffer()).byteLength > 0)
+    const icc = await get(ctx.server, `${base}/iccs/CGATS001Compat-v2-micro.icc`)
+    assert.equal(icc.headers.get('content-type'), 'application/vnd.iccprofile')
+    assert.ok((await icc.arrayBuffer()).byteLength > 0)
+  } finally {
+    await ctx.server.close()
+    await cleanup(ctx.home)
+  }
+})
+
+test('the PDF.js asset route only serves the pinned allowlist', async () => {
+  const ctx = await setup()
+  const base = `/plugins/dsh-file-library/vendor/pdfjs/${PDFJS_VERSION}`
+  try {
+    for (const path of [
+      `${base}/README.md`,
+      `${base}/VERSION`,
+      `${base}/LICENSE`,
+      `${base}/pdf.mjs`,
+      `${base}/cmaps/LICENSE`,
+      `${base}/cmaps/..%2F..%2Fpackage.json`,
+      `/plugins/dsh-file-library/vendor/pdfjs/0.0.0/pdf.min.mjs`,
+      `/plugins/dsh-file-library/vendor/pdfjs/latest/pdf.min.mjs`,
+    ]) {
+      const response = await get(ctx.server, path)
+      assert.equal(response.status, 404, path)
+    }
+    const crossSite = await get(ctx.server, `${base}/pdf.min.mjs`, { 'sec-fetch-site': 'cross-site' })
+    assert.equal(crossSite.status, 403)
+    const posted = await fetch(ctx.server.url(`${base}/pdf.min.mjs`), {
+      method: 'POST', headers: { 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(posted.status, 405)
   } finally {
     await ctx.server.close()
     await cleanup(ctx.home)

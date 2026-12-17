@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { cleanup, loadClient, makeHome, serialize } from './helpers.mjs'
@@ -53,8 +53,10 @@ test('the grid renders thumbnail sources, type chips, recency and session title'
   assert.match(html, /data-dfl-count="2"/)
   assert.match(html, /data-dfl-kind="image"/)
   assert.match(html, /data-dfl-kind="pdf"/)
-  assert.equal((html.match(/<img\b/g) ?? []).length, 1, 'only image rows carry an <img>')
+  assert.equal((html.match(/<img\b/g) ?? []).length, 1, 'before a PDF thumbnail is ready, only image rows carry an <img>')
   assert.match(html, new RegExp(`src="/plugins/dsh-file-library/thumb/${image.sha256}"`))
+  assert.match(html, /class="dfl-thumb dfl-thumb-pdf" data-dfl-thumb-state="idle"/)
+  assert.match(html, />PDF</, 'the PDF fallback is drawn underneath the eventual preview')
   assert.match(html, /sent 3 months ago/)
   assert.match(html, /Quarterly reports/)
   assert.match(html, /data-dfl-chip="pdf"/)
@@ -165,6 +167,10 @@ test('a prefixed deployment builds same-origin URLs under the prefix', async () 
   try {
     assert.equal(api.__internals.apiUrl('index'), '/dsh/plugins/dsh-file-library/index')
     assert.equal(api.__internals.appRoot(), '/dsh/')
+    assert.equal(
+      api.__internals.pdfjsAssetUrl('pdf.worker.min.mjs'),
+      `https://example.test/dsh/plugins/dsh-file-library/vendor/pdfjs/${api.__internals.PDFJS_VERSION}/pdf.worker.min.mjs`,
+    )
   } finally {
     if (previous === undefined) delete globalThis.document
     else globalThis.document = previous
@@ -364,4 +370,261 @@ test('a building index shows the indexing state, and a stale rebuild shows Updat
   const staleHtml = serialize(api.__internals.buildView(stale))
   assert.match(staleHtml, /Updating…/)
   assert.match(staleHtml, /Q3 review\.pdf/)
+})
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+/** Exercise the production PDF-thumbnail scheduler with a controllable renderer. */
+function thumbnailHarness(api, options = {}) {
+  const calls = []
+  const revoked = []
+  let nextUrl = 0
+  const loader = api.__internals.createPdfThumbnailLoader({
+    render(sha, signal) {
+      const pending = deferred()
+      calls.push({ sha, signal, resolve: pending.resolve, reject: pending.reject })
+      return pending.promise
+    },
+    createObjectURL: () => `blob:dfl/test-${++nextUrl}`,
+    revokeObjectURL: url => revoked.push(url),
+    ...options,
+  })
+  return { loader, calls, revoked }
+}
+
+test('PDF thumbnails follow the vendored build and keep a small bounded cache by default', async () => {
+  const api = await loadClient()
+  const internals = api.__internals
+  const vendored = (await readFile(new URL('../lib/vendor/pdfjs/VERSION', import.meta.url), 'utf8')).trim()
+  assert.equal(internals.PDFJS_VERSION, vendored)
+  assert.equal(internals.PDF_THUMB_WIDTH / internals.PDF_THUMB_HEIGHT, 4 / 3)
+  assert.equal(internals.PDF_THUMB_MAX_SOURCE_BYTES, 32 * 1024 * 1024)
+  assert.equal(internals.PDF_THUMB_CACHE_ENTRIES, 24)
+  assert.equal(internals.PDF_THUMB_CACHE_BYTES, 12 * 1024 * 1024)
+  assert.equal(internals.PDF_THUMB_CONCURRENCY, 2)
+  assert.equal(internals.PDF_THUMB_RENDER_TIMEOUT_MS, 15000)
+  assert.equal(
+    internals.pdfjsAssetUrl('pdf.worker.min.mjs'),
+    '/plugins/dsh-file-library/vendor/pdfjs/6.5.438/pdf.worker.min.mjs',
+  )
+})
+
+test('a PDF thumbnail view keeps its type fallback until a rendered image is ready', async () => {
+  const api = await loadClient()
+  const pdf = entry({ sha256: 'b'.repeat(64) })
+  const loading = serialize(api.__internals.pdfThumbnailView(pdf, { status: 'rendering' }))
+  assert.match(loading, /data-dfl-thumb-state="rendering"/)
+  assert.match(loading, />PDF</)
+  assert.doesNotMatch(loading, /<img\b/)
+
+  const ready = serialize(api.__internals.pdfThumbnailView(pdf, { status: 'ready', url: 'blob:dsh/thumb-1' }))
+  assert.match(ready, /data-dfl-thumb-state="ready"/)
+  assert.match(ready, /<img class="dfl-thumb-img dfl-pdf-thumb-img" src="blob:dsh\/thumb-1" alt="" decoding="async" data-dfl-pdf-thumbnail="bbbb/)
+  assert.match(ready, />PDF</, 'the fallback stays underneath the image')
+
+  const failed = serialize(api.__internals.pdfThumbnailView(pdf, { status: 'failed' }))
+  assert.match(failed, /data-dfl-thumb-state="failed"/)
+  assert.doesNotMatch(failed, /<img\b/)
+  assert.match(failed, />PDF</)
+})
+
+test('only ordinary PDF rows inside the source-byte budget are eligible for thumbnails', async () => {
+  const api = await loadClient()
+  const canRender = api.__internals.canRenderPdfThumbnail
+  assert.equal(canRender(entry({})), true)
+  assert.equal(canRender(entry({ bytes: api.__internals.PDF_THUMB_MAX_SOURCE_BYTES })), true)
+  assert.equal(canRender(entry({ bytes: api.__internals.PDF_THUMB_MAX_SOURCE_BYTES + 1 })), false)
+  assert.equal(canRender(entry({ bytes: 'not a size' })), false)
+  assert.equal(canRender(entry({ kind: 'doc' })), false)
+  assert.equal(canRender(entry({ state: 'missing' })), false)
+  assert.equal(canRender(entry({ sha256: '../not-a-sha' })), false)
+  assert.equal(canRender(null), false)
+})
+
+test('the PDF thumbnail queue renders at most two jobs at once and delivers each result', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api, { concurrency: 2 })
+  const seenA = []
+  const seenB = []
+  const seenC = []
+  const unsubscribeA = h.loader.subscribe('a', state => seenA.push(state))
+  h.loader.subscribe('b', state => seenB.push(state))
+  h.loader.subscribe('c', state => seenC.push(state))
+
+  assert.deepEqual(h.calls.map(call => call.sha), ['a', 'b'], 'the third card waits for a slot')
+  assert.deepEqual(seenA.map(state => state.status), ['queued', 'rendering'])
+  assert.deepEqual(seenB.map(state => state.status), ['queued', 'rendering'])
+  assert.deepEqual(seenC.map(state => state.status), ['queued'])
+  assert.deepEqual(h.loader.stats(), { entries: 0, bytes: 0, active: 2, queued: 1, failed: 0, shas: [] })
+
+  h.calls[0].resolve({ size: 100 })
+  await tick()
+  assert.deepEqual(seenA.at(-1), { status: 'ready', url: 'blob:dfl/test-1' })
+  assert.deepEqual(h.calls.map(call => call.sha), ['a', 'b', 'c'], 'resolving a starts the queued job')
+  assert.deepEqual(seenC.map(state => state.status), ['queued', 'rendering'])
+  assert.equal(h.loader.stats().entries, 1)
+  assert.equal(h.loader.stats().active, 2)
+
+  h.calls[1].resolve({ size: 120 })
+  h.calls[2].resolve({ size: 130 })
+  await tick()
+  assert.deepEqual(seenB.at(-1), { status: 'ready', url: 'blob:dfl/test-2' })
+  assert.deepEqual(seenC.at(-1), { status: 'ready', url: 'blob:dfl/test-3' })
+  assert.deepEqual(h.loader.stats(), { entries: 3, bytes: 350, active: 0, queued: 0, failed: 0, shas: ['a', 'b', 'c'] })
+  unsubscribeA()
+  assert.equal(h.revoked.length, 0)
+})
+
+test('PDF thumbnails are shared per SHA, reused across remounts, and failures stay on the fallback', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api)
+  const first = []
+  const second = []
+  const unsubscribeFirst = h.loader.subscribe('dup', state => first.push(state))
+  const unsubscribeSecond = h.loader.subscribe('dup', state => second.push(state))
+  assert.equal(h.calls.length, 1, 'two cards with the same bytes share one render')
+  assert.deepEqual(second.map(state => state.status), ['rendering'])
+
+  h.calls[0].resolve({ size: 42 })
+  await tick()
+  assert.deepEqual(first.at(-1), { status: 'ready', url: 'blob:dfl/test-1' })
+  assert.deepEqual(second.at(-1), { status: 'ready', url: 'blob:dfl/test-1' })
+  unsubscribeFirst()
+  unsubscribeSecond()
+
+  const remounted = []
+  h.loader.subscribe('dup', state => remounted.push(state))
+  assert.deepEqual(remounted, [{ status: 'ready', url: 'blob:dfl/test-1' }], 'a remount receives the cached thumbnail synchronously')
+  assert.equal(h.calls.length, 1, 'a cache hit does not render again')
+  assert.deepEqual(h.loader.stats(), { entries: 1, bytes: 42, active: 0, queued: 0, failed: 0, shas: ['dup'] })
+
+  const broken = []
+  h.loader.subscribe('broken', state => broken.push(state))
+  h.calls[1].reject(new Error('damaged PDF'))
+  await tick()
+  assert.equal(broken.at(-1).status, 'failed')
+  assert.equal(broken.some(state => state.status === 'ready'), false)
+  const repeat = []
+  h.loader.subscribe('broken', state => repeat.push(state))
+  assert.deepEqual(repeat, [{ status: 'failed' }], 'a failed file is remembered without another request')
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.loader.stats().failed, 1)
+})
+
+test('the PDF thumbnail memory cache evicts the least recently used URLs by count and by bytes', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api, { maxEntries: 2, maxBytes: 1000 })
+  const load = async sha => {
+    h.loader.subscribe(sha, () => {})
+    h.calls.find(call => call.sha === sha).resolve({ size: 10 })
+    await tick()
+  }
+  await load('a')
+  await load('b')
+  assert.deepEqual(h.loader.stats().shas, ['a', 'b'])
+  assert.equal(h.loader.peek('a').url, 'blob:dfl/test-1', 'peeking refreshes a without rendering it')
+  await load('c')
+  assert.deepEqual(h.loader.stats().shas, ['a', 'c'])
+  assert.equal(h.loader.stats().entries, 2)
+  assert.equal(h.loader.stats().bytes, 20)
+  assert.deepEqual(h.revoked, ['blob:dfl/test-2'], 'the least recently viewed URL is revoked')
+  assert.deepEqual(h.loader.peek('b'), { status: 'idle' })
+  assert.equal(h.calls.length, 3)
+
+  const byBytes = thumbnailHarness(api, { maxEntries: 24, maxBytes: 25 })
+  for (const sha of ['x', 'y', 'z']) {
+    byBytes.loader.subscribe(sha, () => {})
+    byBytes.calls.find(call => call.sha === sha).resolve({ size: 10 })
+    await tick()
+  }
+  assert.deepEqual(byBytes.loader.stats().shas, ['y', 'z'])
+  assert.equal(byBytes.loader.stats().bytes, 20)
+  assert.deepEqual(byBytes.revoked, ['blob:dfl/test-1'])
+})
+
+test('leaving the viewport cancels queued PDF work and aborts a running render without caching failure', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api, { concurrency: 1 })
+  const statesA = []
+  const statesB = []
+  const unsubscribeA = h.loader.subscribe('a', state => statesA.push(state))
+  const unsubscribeB = h.loader.subscribe('b', state => statesB.push(state))
+  assert.deepEqual(h.calls.map(call => call.sha), ['a'])
+  assert.deepEqual(statesB.map(state => state.status), ['queued'])
+
+  unsubscribeB()
+  assert.deepEqual(h.loader.stats().queued, 0)
+  assert.equal(h.calls.length, 1)
+
+  const runningSignal = h.calls[0].signal
+  assert.equal(runningSignal.aborted, false)
+  unsubscribeA()
+  assert.equal(runningSignal.aborted, true, 'the renderer receives an AbortSignal')
+  h.calls[0].reject(Object.assign(new Error('cancelled'), { name: 'AbortError' }))
+  await tick()
+  assert.equal(statesA.some(state => state.status === 'failed'), false)
+  assert.equal(statesB.some(state => state.status === 'rendering'), false, 'cancelled queued work never started')
+  assert.deepEqual({ active: h.loader.stats().active, queued: h.loader.stats().queued, entries: h.loader.stats().entries, failed: h.loader.stats().failed },
+    { active: 0, queued: 0, entries: 0, failed: 0 })
+
+  const retry = []
+  h.loader.subscribe('a', state => retry.push(state))
+  assert.deepEqual(h.calls.map(call => call.sha), ['a', 'a'], 'returning to the card starts a fresh render')
+  assert.deepEqual(retry.map(state => state.status), ['queued', 'rendering'])
+  h.calls[1].resolve({ size: 12 })
+  await tick()
+  assert.equal(retry.at(-1).status, 'ready')
+  assert.equal(retry.at(-1).url, 'blob:dfl/test-1')
+})
+
+test('a thumbnail larger than the whole cache budget falls back instead of entering the LRU', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api, { maxBytes: 10 })
+  const states = []
+  h.loader.subscribe('huge', state => states.push(state))
+  h.calls[0].resolve({ size: 11 })
+  await tick()
+  assert.equal(states.at(-1).status, 'failed')
+  assert.deepEqual(h.revoked, [], 'no blob URL was created for an oversized result')
+  assert.deepEqual(h.loader.stats(), { entries: 0, bytes: 0, active: 0, queued: 0, failed: 1, shas: [] })
+})
+
+test('a stalled PDF render times out, aborts its signal, frees the slot and stays on fallback', async () => {
+  const api = await loadClient()
+  const h = thumbnailHarness(api, { concurrency: 1, timeoutMs: 20 })
+  const statesA = []
+  const statesB = []
+  h.loader.subscribe('a', state => statesA.push(state))
+  h.loader.subscribe('b', state => statesB.push(state))
+  assert.deepEqual(h.calls.map(call => call.sha), ['a'])
+  const deadline = Date.now() + 1000
+  while (h.calls.length < 2 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.deepEqual(h.calls.map(call => call.sha), ['a', 'b'], 'the waiting card takes the freed slot')
+  assert.equal(h.calls[0].signal.aborted, true)
+  assert.equal(statesA.at(-1).status, 'failed')
+  assert.deepEqual(statesB.map(state => state.status), ['queued', 'rendering'])
+  assert.equal(h.loader.stats().failed, 1)
+
+  h.calls[1].resolve({ size: 20 })
+  await tick()
+  assert.equal(statesB.at(-1).status, 'ready')
+  assert.equal(statesB.at(-1).url, 'blob:dfl/test-1')
+
+  h.calls[0].resolve({ size: 10 })
+  await tick()
+  assert.equal(h.loader.peek('a').status, 'failed', 'a late result after timeout is ignored')
+  assert.equal(h.loader.stats().entries, 1, 'only the successful b thumbnail is cached')
+  assert.deepEqual(h.loader.stats(), { entries: 1, bytes: 20, active: 0, queued: 0, failed: 1, shas: ['b'] })
 })
