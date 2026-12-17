@@ -9,6 +9,7 @@
 import { join } from 'node:path'
 import { createLibrary } from './lib/library.js'
 import { createFiler } from './lib/filing.js'
+import { createPinStore } from './lib/pins.js'
 import { createRoutes, ROUTE_PREFIX } from './lib/routes.js'
 import { createWorkspaceResolver } from './lib/sessions.js'
 import { createToolDefinitions } from './lib/tools.js'
@@ -19,17 +20,19 @@ export const name = 'dsh-file-library'
 
 /**
  * @param {object} ctx Cordis host context
- * @param {{home?: string, cacheDir?: string, limits?: object}} [config]
+ * @param {{home?: string, cacheDir?: string, stateDir?: string, limits?: object}} [config]
  */
 export function apply(ctx, config = {}) {
   const home = resolveHome(config.home)
   const limits = { ...DEFAULT_LIMITS, ...(config.limits ?? {}) }
   const cacheDir = config.cacheDir ?? join(home, 'cache', 'dsh-file-library')
+  const stateDir = config.stateDir ?? join(home, 'dsh-file-library')
 
   const library = createLibrary({ home, limits, cacheDir })
   const filer = createFiler({ home, limits })
+  const pins = createPinStore({ home, stateDir })
   const resolveWorkspace = createWorkspaceResolver({ home, library, limits })
-  const routes = createRoutes({ library, filer, resolveWorkspace, cacheDir, limits })
+  const routes = createRoutes({ library, filer, pins, resolveWorkspace, cacheDir, limits })
 
   // Never wait on the index during activation: a cache loads immediately and
   // a cold install builds in the background while reads and tools report
@@ -46,7 +49,7 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(['tools'], (toolCtx) => {
     toolCtx.effect(() => {
-      const definitions = createToolDefinitions({ library, filer, resolveWorkspace })
+      const definitions = createToolDefinitions({ library, filer, pins, resolveWorkspace })
       const disposers = definitions.map(definition => toolCtx.tools.register(definition))
       return () => {
         for (const dispose of disposers) dispose()
@@ -59,6 +62,7 @@ export function apply(ctx, config = {}) {
     cacheDir,
     library,
     filer,
+    pins,
     routes,
   }
 }

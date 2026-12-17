@@ -227,10 +227,63 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * Pinned rows first, newest pin first. Unpinned rows keep the order they
+     * arrived in (the host's recency order). `_order` is a client-only rank
+     * that lets an optimistic pin or a failed request restore that position
+     * without disturbing any other file.
+     */
+    function sortPinnedFirst(entries) {
+      return entries.map((entry, index) => ({ entry, index })).sort((left, right) => {
+        const a = left.entry
+        const b = right.entry
+        const aPinned = a?.pinned === true
+        const bPinned = b?.pinned === true
+        if (aPinned !== bPinned) return aPinned ? -1 : 1
+        if (aPinned) {
+          const delta = Date.parse(b.pinnedAt) - Date.parse(a.pinnedAt)
+          if (Number.isFinite(delta) && delta !== 0) return delta
+        }
+        const aRank = Number.isFinite(a?._order) ? a._order : left.index
+        const bRank = Number.isFinite(b?._order) ? b._order : right.index
+        return aRank - bRank
+      }).map(item => item.entry)
+    }
+
+    function visibleEntries(entries, query, kind) {
+      return sortPinnedFirst(filterEntries(entries, query, kind))
+    }
+
+    /** Small inline SVG pushpin; filled when pinned, outline when available. */
+    function pinIcon(pinned, className = 'dfl-pin-glyph') {
+      return h('svg', {
+        className,
+        viewBox: '0 0 24 24',
+        width: '15',
+        height: '15',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      },
+        h('path', {
+          d: 'M9 3h6l-1 6 4 4H6l4-4-1-6z',
+          fill: pinned ? 'currentColor' : 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.7',
+          strokeLinejoin: 'round',
+        }),
+        h('path', {
+          d: 'M12 13v8',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.7',
+          strokeLinecap: 'round',
+        }))
+    }
+
     /** Pure view model; exported for DOM-free layout tests. */
     function buildModel(input) {
       const entries = Array.isArray(input.entries) ? input.entries : []
-      const visible = filterEntries(entries, input.query ?? '', input.kind ?? 'all')
+      const visible = visibleEntries(entries, input.query ?? '', input.kind ?? 'all')
       return {
         entries: visible,
         allEntries: entries,
@@ -261,6 +314,9 @@ window.__ModuleLoader__.load({
           ? Math.max(0, Math.trunc(Number(input.foreignCount)))
           : entries.filter(entry => entry.state === 'global').length,
         totalAll: Number.isFinite(Number(input.totalAll)) ? Math.max(0, Math.trunc(Number(input.totalAll))) : entries.length,
+        pendingPins: Array.isArray(input.pendingPins) ? input.pendingPins : [],
+        pinsAvailable: input.pinsAvailable !== false,
+        pinsError: typeof input.pinsError === 'string' && input.pinsError !== '' ? input.pinsError : null,
         now: Number(input.now) || Date.now(),
         handlers: input.handlers ?? {},
         emptyLibrary: entries.length === 0,
@@ -299,20 +355,28 @@ window.__ModuleLoader__.load({
 
     function card(entry, index, model) {
       const selected = model.selected.includes(entry.sha256)
+      const pinned = entry.pinned === true
+      const pending = model.pendingPins.includes(entry.sha256)
+      const pinLabel = pinned ? `Unpin ${entry.name}` : `Pin ${entry.name}`
       const handlers = model.handlers
       return h('div', {
         key: entry.sha256,
         role: 'option',
         tabIndex: model.active === index ? 0 : -1,
         'aria-selected': selected,
-        className: `dfl-card${selected ? ' is-selected' : ''}${model.active === index ? ' is-active' : ''}`,
+        className: `dfl-card${selected ? ' is-selected' : ''}${pinned ? ' is-pinned' : ''}${model.active === index ? ' is-active' : ''}`,
         'data-dfl-sha': entry.sha256,
         'data-dfl-name': entry.name,
         'data-dfl-kind': entry.kind,
         'data-dfl-state': entry.state ?? 'global',
+        'data-dfl-pinned': pinned ? '1' : '0',
         onClick: event => handlers.onActivate?.(index, event),
         onDoubleClick: () => handlers.onUse?.(entry),
-        onKeyDown: event => handlers.onCardKeyDown?.(event, index, entry),
+        onKeyDown: event => {
+          // Keyboard activation belongs to a focused checkbox, action, or pin,
+          // never to the card underneath it.
+          if (event.target === event.currentTarget) handlers.onCardKeyDown?.(event, index, entry)
+        },
       },
         h('input', {
           type: 'checkbox',
@@ -322,6 +386,25 @@ window.__ModuleLoader__.load({
           onClick: event => event.stopPropagation(),
           onChange: () => handlers.onToggleSelect?.(entry.sha256),
         }),
+        h('button', {
+          type: 'button',
+          className: `dfl-pin-btn${pinned ? ' is-pinned' : ''}`,
+          'data-dfl-pin': entry.sha256,
+          'data-dfl-pinned': pinned ? '1' : '0',
+          'data-dfl-pin-pending': pending ? '1' : '0',
+          'aria-label': pinLabel,
+          'aria-pressed': pinned ? 'true' : 'false',
+          title: model.pinsAvailable
+            ? (pinned ? 'Unpin — return to the ordinary file list' : 'Pin to the top')
+            : 'Pin storage is unavailable',
+          disabled: pending || !model.pinsAvailable,
+          onClick: event => {
+            event.stopPropagation()
+            event.preventDefault()
+            if (model.pinsAvailable && !pending) handlers.onTogglePin?.(entry)
+          },
+          onDoubleClick: event => event.stopPropagation(),
+        }, pinIcon(pinned)),
         thumb(entry, model),
         h('span', { className: 'dfl-card-body' },
           h('span', { className: 'dfl-name', title: entry.name }, entry.name),
@@ -331,6 +414,9 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dfl-source', title: entry.sessionTitle },
             relativeTime(entry.sentAt, model.now),
             entry.sessionTitle ? ` · ${entry.sessionTitle}` : ''),
+          pinned
+            ? h('span', { className: 'dfl-pinned-label', 'data-dfl-pinned-label': '1' }, 'Pinned')
+            : null,
           entry.state === 'missing'
             ? h('span', { className: 'dfl-missing', 'data-dfl-missing': '1' }, 'Missing · bytes are gone')
             : null,
@@ -409,6 +495,14 @@ window.__ModuleLoader__.load({
       const handlers = model.handlers
       const selected = model.selected
       const activeEntry = model.entries[model.active]
+      const pinnedVisible = []
+      const otherVisible = []
+      model.entries.forEach((entry, index) => {
+        (entry.pinned === true ? pinnedVisible : otherVisible).push({ entry, index })
+      })
+      const renderCards = items => h('div',
+        { className: model.view === 'list' ? 'dfl-list' : 'dfl-grid' },
+        items.map(({ entry, index }) => card(entry, index, model)))
       return h('div', {
         className: 'dfl-root',
         'data-dfl-root': '1',
@@ -487,6 +581,10 @@ window.__ModuleLoader__.load({
             ? h('p', { className: 'dfl-coverage', 'data-dfl-coverage': 'truncated', role: 'status' },
               coverageText(model.coverage))
             : null,
+          model.pinsAvailable === false
+            ? h('p', { className: 'dfl-pin-warning', 'data-dfl-pin-warning': '1', role: 'status' },
+              model.pinsError ?? 'Pinned files are unavailable right now.')
+            : null,
           h('div', { className: 'dfl-search-row' },
             h('input', {
               type: 'search',
@@ -521,8 +619,30 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'dfl-error', role: 'alert' }, h('p', null, model.error), h('button', { type: 'button', className: 'dfl-btn', onClick: () => handlers.onRefresh?.() }, 'Retry'))
               : model.entries.length === 0
                 ? emptyState(model)
-                : h('div', { className: model.view === 'list' ? 'dfl-list' : 'dfl-grid' },
-                  model.entries.map((entry, index) => card(entry, index, model)))),
+                : pinnedVisible.length > 0
+                  ? h('div', { className: 'dfl-results', 'data-dfl-grouped': '1' },
+                    h('section', {
+                      className: 'dfl-pinned-section',
+                      'data-dfl-pinned-section': '1',
+                      'aria-label': 'Pinned files',
+                    },
+                      h('div', { className: 'dfl-section-head dfl-pinned-head' },
+                        pinIcon(true, 'dfl-section-icon'),
+                        h('span', { className: 'dfl-section-title' }, 'Pinned'),
+                        h('span', { className: 'dfl-section-count', 'data-dfl-pinned-count': String(pinnedVisible.length) }, String(pinnedVisible.length))),
+                      renderCards(pinnedVisible)),
+                    otherVisible.length > 0
+                      ? h('section', {
+                        className: 'dfl-other-section',
+                        'data-dfl-other-section': '1',
+                        'aria-label': 'Other files',
+                      },
+                        h('div', { className: 'dfl-section-head' },
+                          h('span', { className: 'dfl-section-title' }, 'Other files'),
+                          h('span', { className: 'dfl-section-count' }, String(otherVisible.length))),
+                        renderCards(otherVisible))
+                      : null)
+                  : renderCards(model.entries.map((entry, index) => ({ entry, index })))),
         model.toast
           ? h('div', { className: 'dfl-toast', role: 'status' }, model.toast)
           : null,
@@ -574,6 +694,7 @@ window.__ModuleLoader__.load({
         selected: [], active: 0, toast: null, filedCount: 0,
         scope: readScopePreference(sessionId), scopeFallback: null, totalAll: 0, coverage: null, foreignCount: 0,
         importOpen: false, importPath: '', importing: false,
+        pendingPins: [], pinsAvailable: true, pinsError: null,
       })
       const [width, setWidth] = useState(() => {
         if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth)) return Math.min(1200, window.innerWidth)
@@ -581,6 +702,7 @@ window.__ModuleLoader__.load({
       })
       const rootRef = useRef(null)
       const searchRef = useRef(null)
+      const pinBusy = useRef(new Set())
 
       const load = useCallback(async (scopeArg, options = {}) => {
         const asked = scopeArg === 'all' ? 'all' : 'workspace'
@@ -611,11 +733,15 @@ window.__ModuleLoader__.load({
             refreshing: data.refreshing === true,
             indexState: typeof data.state === 'string' ? data.state : null,
             error: null,
-            entries,
+            // `_order` is client-only and restores ordinary recency positions
+            // after optimistic reorder, rollback, and unpin.
+            entries: entries.map((entry, index) => ({ ...entry, _order: Number.isFinite(entry.recencyRank) ? entry.recencyRank : index })),
             filedCount: Number(data.filedCount) || 0,
             scope: effective,
             scopeFallback: fallback,
             coverage: data.coverage ?? null,
+            pinsAvailable: data.pinsAvailable !== false,
+            pinsError: typeof data.pinsError === 'string' && data.pinsError !== '' ? data.pinsError : null,
             totalAll,
             selected: current.selected.filter(sha => entries.some(entry => entry.sha256 === sha)),
             active: 0,
@@ -739,6 +865,74 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
 
+      // Set the desired pin state, not a toggle: the host is authoritative and
+      // retries are idempotent. Only this row is optimistic; a failed write
+      // restores that row alone and leaves every other pin untouched.
+      const pinEntry = useCallback(async entry => {
+        const sha = entry.sha256
+        const name = entry.name
+        const wantPinned = entry.pinned !== true
+        if (state.pinsAvailable === false || pinBusy.current.has(sha)) return
+        pinBusy.current.add(sha)
+        const original = { ...entry, pinned: entry.pinned === true, pinnedAt: entry.pinnedAt ?? null }
+        setState(current => {
+          let entries = current.entries.map(row => row.sha256 === sha
+            ? { ...row, pinned: wantPinned, pinnedAt: wantPinned ? new Date().toISOString() : null }
+            : row)
+          if (!wantPinned && current.scope === 'workspace') {
+            const row = entries.find(candidate => candidate.sha256 === sha)
+            if (row !== undefined && row.inWorkspace !== true && row.filed !== true) {
+              entries = entries.filter(candidate => candidate.sha256 !== sha)
+            }
+          }
+          return {
+            ...current,
+            entries: sortPinnedFirst(entries),
+            pendingPins: [...current.pendingPins, sha],
+          }
+        })
+        try {
+          const result = await postJson('pin', { sha, pinned: wantPinned })
+          setState(current => {
+            let entries = current.entries.map(row => row.sha256 === sha
+              ? { ...row, pinned: result.pinned === true, pinnedAt: result.pinnedAt ?? null }
+              : row)
+            // A concurrent reload may have restored an unpinned foreign
+            // shortcut to workspace scope before this response landed.
+            if (result.pinned !== true && current.scope === 'workspace') {
+              const row = entries.find(candidate => candidate.sha256 === sha)
+              if (row !== undefined && row.inWorkspace !== true && row.filed !== true) {
+                entries = entries.filter(candidate => candidate.sha256 !== sha)
+              }
+            }
+            return {
+              ...current,
+              entries: sortPinnedFirst(entries),
+              pendingPins: current.pendingPins.filter(value => value !== sha),
+              toast: result.pinned === true ? `Pinned ${name}` : `Unpinned ${name}`,
+            }
+          })
+        } catch (error) {
+          setState(current => {
+            const currentRow = current.entries.find(row => row.sha256 === sha)
+            const restored = {
+              ...(currentRow ?? original),
+              pinned: original.pinned,
+              pinnedAt: original.pinnedAt,
+              _order: original._order,
+            }
+            return {
+              ...current,
+              entries: sortPinnedFirst([...current.entries.filter(row => row.sha256 !== sha), restored]),
+              pendingPins: current.pendingPins.filter(value => value !== sha),
+              toast: `Could not ${wantPinned ? 'pin' : 'unpin'} ${name}: ${error instanceof Error ? error.message : String(error)}`,
+            }
+          })
+        } finally {
+          pinBusy.current.delete(sha)
+        }
+      }, [state.pinsAvailable])
+
       const useEntries = useCallback(async entries => {
         const usable = entries.filter(entry => entry.state !== 'missing')
         if (usable.length === 0) {
@@ -772,7 +966,7 @@ window.__ModuleLoader__.load({
       })), [])
 
       const move = useCallback(delta => setState(current => {
-        const visible = filterEntries(current.entries, current.query, current.kind)
+        const visible = visibleEntries(current.entries, current.query, current.kind)
         if (visible.length === 0) return current
         const next = Math.max(0, Math.min(visible.length - 1, current.active + delta))
         return { ...current, active: next }
@@ -791,6 +985,9 @@ window.__ModuleLoader__.load({
         error: state.error,
         toast: state.toast,
         filedCount: state.filedCount,
+        pendingPins: state.pendingPins,
+        pinsAvailable: state.pinsAvailable,
+        pinsError: state.pinsError,
         width,
         fullscreen: info.sidebar.fullscreen === true,
         sessionId,
@@ -813,7 +1010,7 @@ window.__ModuleLoader__.load({
           onClearSelection: () => update({ selected: [] }),
           onActivate: index => {
             setState(current => {
-              const visible = filterEntries(current.entries, current.query, current.kind)
+              const visible = visibleEntries(current.entries, current.query, current.kind)
               const entry = visible[index]
               if (entry === undefined) return current
               return {
@@ -849,7 +1046,7 @@ window.__ModuleLoader__.load({
               event.preventDefault()
               update({ query: '', kind: 'all', selected: [], active: 0 })
             } else if (event.key === 'Enter' && event.target === event.currentTarget) {
-              const visible = filterEntries(state.entries, state.query, state.kind)
+              const visible = visibleEntries(state.entries, state.query, state.kind)
               const entry = visible[state.active]
               if (entry !== undefined) { event.preventDefault(); void useEntries([entry]) }
             }
@@ -865,6 +1062,7 @@ window.__ModuleLoader__.load({
             void useEntries(rows)
           },
           onUse: entry => { void useEntries([entry]) },
+          onTogglePin: entry => { void pinEntry(entry) },
           onOpen: entry => {
             if (entry.state === 'missing') {
               setState(current => notify(current, 'That file is missing from this host.'))
@@ -912,6 +1110,12 @@ window.__ModuleLoader__.load({
 .dfl-chip:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
 .dfl-chip.is-active{background:var(--dsw-alias-interactive-bg-hover,rgba(99,132,255,.16));border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.6))}
 .dfl-chip-count{color:var(--dsw-alias-label-tertiary,inherit);font-variant-numeric:tabular-nums}
+.dfl-pin-warning{margin:0;color:var(--dsw-alias-label-secondary,inherit);font-size:11px;line-height:1.5;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.25));border-radius:6px;padding:4px 7px;background:var(--dsw-alias-surface-2,rgba(127,127,127,.06))}
+.dfl-section-head{display:flex;align-items:center;gap:6px;padding:11px 12px 0;color:var(--dsw-alias-label-secondary,inherit);font-size:11px;font-weight:600;letter-spacing:.045em;text-transform:uppercase}
+.dfl-pinned-head{color:var(--dsw-alias-label-primary,inherit)}
+.dfl-section-icon{width:14px;height:14px;flex:none;color:var(--dsw-alias-label-accent,var(--dsw-alias-interactive-bg-accent,#3d6fe0))}
+.dfl-section-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;padding:0 5px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-label-secondary,inherit);font-size:10.5px;letter-spacing:0;font-variant-numeric:tabular-nums}
+.dfl-other-section{border-top:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.18));margin-top:3px}
 .dfl-toolbar{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 12px;border-top:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.18));border-bottom:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.18));background:var(--dsw-alias-surface-2,rgba(127,127,127,.05))}
 .dfl-toolbar-count{color:var(--dsw-alias-label-secondary,inherit);font-size:12px;margin-right:2px}
 .dfl-btn{appearance:none;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.32));background:var(--dsw-specific-input-major,transparent);color:inherit;border-radius:7px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer}
@@ -925,7 +1129,20 @@ window.__ModuleLoader__.load({
 .dfl-card:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
 .dfl-card.is-selected{border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.75));background:var(--dsw-alias-interactive-bg-hover,rgba(99,132,255,.1))}
 .dfl-card:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-border-accent,rgba(99,132,255,.75))}
-.dfl-list .dfl-card{flex-direction:row;align-items:center;gap:10px;border-radius:8px;padding:7px 10px}
+.dfl-card.is-pinned{border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.55));background:var(--dsw-alias-interactive-bg-hover,rgba(99,132,255,.09));box-shadow:inset 3px 0 0 var(--dsw-alias-interactive-bg-accent,#3d6fe0)}
+.dfl-card.is-pinned:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(99,132,255,.14))}
+.dfl-card.is-pinned:focus-visible{box-shadow:inset 3px 0 0 var(--dsw-alias-interactive-bg-accent,#3d6fe0),0 0 0 2px var(--dsw-alias-border-accent,rgba(99,132,255,.75))}
+.dfl-list .dfl-card{flex-direction:row;align-items:center;gap:10px;border-radius:8px;padding:7px 42px 7px 10px}
+.dfl-pin-btn{position:absolute;top:6px;right:6px;z-index:3;appearance:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border-radius:999px;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.32));background:var(--dsw-specific-input-major,var(--dsw-alias-surface-2,rgba(127,127,127,.16)));color:var(--dsw-alias-label-secondary,inherit);cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.12);transition:background .12s,color .12s,border-color .12s}
+.dfl-pin-btn:hover{color:var(--dsw-alias-label-primary,inherit);border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.55));background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+.dfl-pin-btn:focus-visible{outline:2px solid var(--dsw-alias-border-accent,rgba(99,132,255,.75));outline-offset:1px}
+.dfl-pin-btn.is-pinned{background:var(--dsw-alias-interactive-bg-accent,#3d6fe0);border-color:transparent;color:#fff}
+.dfl-pin-btn.is-pinned:hover{background:var(--dsw-alias-interactive-bg-accent,#3d6fe0);color:#fff;filter:brightness(1.06)}
+.dfl-pin-btn[disabled]{opacity:.55;cursor:default}
+.dfl-pin-btn[data-dfl-pin-pending="1"]{cursor:progress}
+.dfl-pin-glyph{width:15px;height:15px;display:block}
+.dfl-list .dfl-pin-btn{top:50%;right:9px;transform:translateY(-50%)}
+.dfl-pinned-label{color:var(--dsw-alias-label-accent,var(--dsw-alias-interactive-bg-accent,#3d6fe0));font-size:10.5px;font-weight:600;line-height:1.35}
 .dfl-check{position:absolute;top:6px;left:6px;z-index:2;accent-color:var(--dsw-alias-border-accent,#6384ff);opacity:0;transition:opacity .1s}
 .dfl-card:hover .dfl-check,.dfl-card.is-selected .dfl-check,.dfl-card:focus-within .dfl-check{opacity:1}
 .dfl-thumb{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:4/3;border-radius:7px;overflow:hidden;background:var(--dsw-alias-surface-3,rgba(127,127,127,.09));flex:none}
@@ -968,6 +1185,7 @@ window.__ModuleLoader__.load({
 @container (max-width:520px){
   .dfl-grid{grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px;padding:8px}
   .dfl-head{padding:8px 8px 4px}
+  .dfl-section-head{padding:9px 8px 0}
   .dfl-source{display:none}
   .dfl-scope-count{display:none}
   .dfl-foot{display:none}
@@ -980,6 +1198,7 @@ window.__ModuleLoader__.load({
 @media (prefers-reduced-motion:reduce){
   .dfl-spinner{animation:none}
   .dfl-check{transition:none}
+  .dfl-pin-btn{transition:none}
 }
 `
 
@@ -1031,6 +1250,8 @@ window.__ModuleLoader__.load({
       buildView,
       buildReference,
       filterEntries,
+      sortPinnedFirst,
+      pinIcon,
       formatBytes,
       relativeTime,
       insertReference,

@@ -1,6 +1,6 @@
 {
   "name": "dsh-file-library",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": false,
   "description": "A searchable library of every file ever sent to DeepSeek Harness, with one-click filing into the session workspace and reuse in any chat.",
   "license": "MIT",
@@ -44,10 +44,10 @@
   },
   "engines": {
     "node": ">=22.15.0",
-    "dsh": ">=0.2.2-rc.3 <0.4.0-0"
+    "dsh": ">=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "scripts": {
-    "test": "node --test test/index.test.mjs test/async-index.test.mjs test/filing.test.mjs test/routes.test.mjs test/client.test.mjs test/tools.test.mjs test/host-smoke.test.mjs test/plugin.test.mjs",
+    "test": "node --test test/index.test.mjs test/async-index.test.mjs test/filing.test.mjs test/routes.test.mjs test/client.test.mjs test/pins.test.mjs test/tools.test.mjs test/host-smoke.test.mjs test/plugin.test.mjs",
     "pack:dry": "npm pack --dry-run"
   },
   "dsh": {

@@ -122,7 +122,9 @@ test('a cold start answers immediately with state building and refreshing true',
     assert.equal(body.entries.length, 0)
 
     ctx.release()
-    assert.equal(await waitFor(() => ctx.library.status().state === 'ready'), true)
+    // Rows become readable when apply() lands; the cache write finishes just
+    // after that. Wait for the whole rebuild to settle before removing its home.
+    assert.equal(await waitFor(() => ctx.library.status().state === 'ready' && ctx.library.status().refreshing === false), true)
     assert.equal(ctx.library.status().count, 1)
   } finally {
     if (server !== undefined) await server.close()
@@ -208,7 +210,7 @@ test('agent tools report a building index instead of waiting on a cold scan', as
     assert.match(useResult.message, /still building/)
 
     ctx.release()
-    assert.equal(await waitFor(() => ctx.library.status().state === 'ready'), true)
+    assert.equal(await waitFor(() => ctx.library.status().state === 'ready' && ctx.library.status().refreshing === false), true)
   } finally {
     await cleanup(ctx.home)
   }
