@@ -33,6 +33,11 @@ window.__ModuleLoader__.load({
     const KIND_LABEL = {
       all: 'All', pdf: 'PDF', image: 'Images', doc: 'Docs', xlsx: 'Sheets', zip: 'Archives', other: 'Other',
     }
+    // Built-in DSH document viewer. The public right-sidebar registry exposes
+    // its `text` tab type; capability is detected from that live registration,
+    // never from the plugin's declared DSH version range.
+    const BUILTIN_PREVIEW_KIND = 'text'
+    const BUILTIN_PREVIEW_ID = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview'
 
     // One tab browses its own workspace by default; the whole-library view is
     // an explicit second choice, remembered per browser for the next open.
@@ -127,6 +132,7 @@ window.__ModuleLoader__.load({
       if (!response.ok) {
         const error = new Error(body?.error ?? `HTTP ${response.status}`)
         error.status = response.status
+        if (typeof body?.code === 'string') error.code = body.code
         throw error
       }
       return body
@@ -202,9 +208,144 @@ window.__ModuleLoader__.load({
       return apiUrl(`thumb/${sha}`)
     }
 
-    /** Raw bytes of one indexed object; opened in a new tab, never filed. */
+    /** Raw bytes of one indexed object; PDF thumbnails still read this original route. */
     function objectUrl(sha) {
       return apiUrl(`object/${sha}`)
+    }
+
+    /** Forced-download form of the original object: attachment disposition and a safe type. */
+    function downloadUrl(sha) {
+      return `${objectUrl(sha)}?download=1`
+    }
+
+    /* ----------------------------------------------------------- previews -- */
+
+    /**
+     * Is the installed built-in document preview really available? Requires
+     * the in-force `text` tab type to be the built-in implementation and the
+     * public right-sidebar resource opener to exist. A missing type, a foreign
+     * type shadowing `text`, or an older host all remove the Preview affordance.
+     */
+    function builtinPreviewAvailable(ctx = clientCtx) {
+      try {
+        const registry = ctx?.sidebarRightTabs
+        const sidebar = ctx?.sidebarRight
+        if (registry === null || registry === undefined || typeof registry.get !== 'function') return false
+        const registered = registry.get(BUILTIN_PREVIEW_KIND)
+        if (registered === null || registered === undefined || registered.id !== BUILTIN_PREVIEW_ID) return false
+        return sidebar !== null && sidebar !== undefined && typeof sidebar.openResource === 'function'
+      } catch {
+        return false
+      }
+    }
+
+    /**
+     * Bind the public opener to this library tab's session. `openResource`
+     * acts on the on-screen session and honours the explicit `kind`; the tab
+     * body is only visible/clickable while its own session is on screen, so a
+     * mismatch after an async preparation means the user switched away.
+     */
+    function builtinPreviewOpener(sessionId) {
+      if (!builtinPreviewAvailable(clientCtx)) return undefined
+      const sidebar = clientCtx.sidebarRight
+      return (address, options) => {
+        const mounted = sidebar.mounted
+        if (mounted !== null && mounted !== undefined && typeof mounted.getSnapshot === 'function') {
+          const active = mounted.getSnapshot()
+          if (active !== sessionId) {
+            throw Object.assign(new Error('the library session is no longer on screen'), { code: 'session-changed' })
+          }
+        }
+        sidebar.openResource(address, options)
+      }
+    }
+
+    const PREVIEW_FAILURE_TEXT = {
+      'invalid-request': 'the preview request was not accepted',
+      'invalid-session': 'this session is not available for preview',
+      'unknown-session': 'this session is not available for preview',
+      'not-indexed': 'the file is not in the library index',
+      'missing-bytes': 'the original bytes are missing or changed',
+      'unsupported-format': 'this format is not supported by the built-in preview',
+      'too-large': 'the file is too large to preview',
+      'cache-unavailable': 'preview storage is busy or full; please try again',
+      'io-error': 'the preview copy could not be written',
+      'bad-response': 'the host returned an unusable preview address',
+      'viewer-unavailable': 'the built-in preview is unavailable in this DSH version',
+      'session-changed': 'the library session is no longer on screen; open the library again and retry',
+    }
+
+    /** Short, bounded wording for a failed preparation or handoff. */
+    function previewFailureText(error) {
+      const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : undefined
+      if (code !== undefined && Object.hasOwn(PREVIEW_FAILURE_TEXT, code)) return PREVIEW_FAILURE_TEXT[code]
+      const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+      const text = raw.trim()
+      return text === '' ? 'unknown error' : text.slice(0, 160)
+    }
+
+    function previewStatusMessage(entry, error) {
+      const rawName = typeof entry?.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : 'this file'
+      const name = rawName.length > 80 ? `${rawName.slice(0, 79)}…` : rawName
+      return `Could not preview ${name}: ${previewFailureText(error)}. You can still download the original.`
+    }
+
+    /**
+     * Asynchronous Preview flow, independent of React so the DOM-free harness
+     * can exercise it. Never opens a browser window or tab: it asks the host to
+     * prepare a disposable copy, then hands the returned address to DSH's
+     * built-in viewer through the public right-sidebar opener.
+     */
+    function createPreviewController(options) {
+      const {
+        getSessionId, getOpenResource,
+        prepare = (sha256, sessionId) => postJson('preview', { sha256, sessionId }),
+        onPrepareChange = () => {},
+        onError = () => {},
+      } = options
+      const busy = new Set()
+      return {
+        isPreparing: sha => busy.has(sha),
+        async preview(entry) {
+          const sha = typeof entry?.sha256 === 'string' ? entry.sha256 : ''
+          if (sha === '') return { ok: false, reason: 'invalid-entry' }
+          if (busy.has(sha)) return { ok: false, skipped: true }
+          if (entry.state === 'missing') {
+            const error = Object.assign(new Error('missing'), { code: 'missing-bytes' })
+            onError(entry, previewStatusMessage(entry, error))
+            return { ok: false, error }
+          }
+          if (typeof getOpenResource() !== 'function') {
+            const error = Object.assign(new Error('viewer unavailable'), { code: 'viewer-unavailable' })
+            onError(entry, previewStatusMessage(entry, error))
+            return { ok: false, error }
+          }
+          busy.add(sha)
+          onPrepareChange(sha, true)
+          try {
+            const prepared = await prepare(sha, getSessionId())
+            if (prepared === null || typeof prepared !== 'object'
+              || typeof prepared.address !== 'string'
+              || !prepared.address.startsWith('dsh-resource://file/session/')) {
+              throw Object.assign(new Error('the host returned an unusable preview address'), { code: 'bad-response' })
+            }
+            // Re-check after the await: the type may have been unregistered or
+            // the user may have switched sessions while the copy was prepared.
+            const opener = getOpenResource()
+            if (typeof opener !== 'function') {
+              throw Object.assign(new Error('the built-in preview is unavailable'), { code: 'viewer-unavailable' })
+            }
+            opener(prepared.address, { kind: BUILTIN_PREVIEW_KIND })
+            return { ok: true, address: prepared.address, alias: prepared.alias }
+          } catch (error) {
+            onError(entry, previewStatusMessage(entry, error))
+            return { ok: false, error }
+          } finally {
+            busy.delete(sha)
+            onPrepareChange(sha, false)
+          }
+        },
+      }
     }
 
     /* ----------------------------------------------------------- PDF thumbs -- */
@@ -777,6 +918,12 @@ window.__ModuleLoader__.load({
         pendingPins: Array.isArray(input.pendingPins) ? input.pendingPins : [],
         pinsAvailable: input.pinsAvailable !== false,
         pinsError: typeof input.pinsError === 'string' && input.pinsError !== '' ? input.pinsError : null,
+        // Preview is offered only when the live built-in text type exists and
+        // the host marked the row previewable.
+        previewAvailable: input.previewAvailable === true,
+        preparingPreviews: Array.isArray(input.preparingPreviews)
+          ? input.preparingPreviews.filter(sha => typeof sha === 'string')
+          : [],
         now: Number(input.now) || Date.now(),
         handlers: input.handlers ?? {},
         emptyLibrary: entries.length === 0,
@@ -888,20 +1035,79 @@ window.__ModuleLoader__.load({
             ? h('span', { className: 'dfl-imported', 'data-dfl-imported': '1' }, 'Imported')
             : null,
           entry.filed ? h('span', { className: 'dfl-filed' }, `Filed · library/${entry.name}`) : null,
-          h('span', { className: 'dfl-actions' },
-            h('button', {
-              type: 'button',
-              className: 'dfl-open',
-              'data-dfl-open': entry.sha256,
-              title: entry.state === 'missing'
-                ? 'The bytes are missing from this host'
-                : `Open ${entry.name} in a new tab (nothing is copied)`,
-              disabled: entry.state === 'missing',
-              onClick: event => {
-                event.stopPropagation()
-                if (entry.state !== 'missing') handlers.onOpen?.(entry)
-              },
-            }, entry.kind === 'image' || entry.kind === 'pdf' ? 'Preview' : 'Open'))))
+          actionButtons(entry, model)))
+    }
+
+    /**
+     * Preview / Download / missing controls. A preview-eligible row keeps a
+     * separate Download link beside Preview; ineligible rows (unsupported,
+     * oversized, or a host without the built-in type) say Download and use the
+     * forced-download form of the original route. Missing rows stay disabled.
+     */
+    function actionButtons(entry, model) {
+      const handlers = model.handlers
+      const sha = entry.sha256
+      const name = typeof entry.name === 'string' ? entry.name : 'file'
+      const stop = event => event.stopPropagation()
+      const missing = entry.state === 'missing'
+      const preview = entry.preview
+      const eligible = !missing && model.previewAvailable === true
+        && preview !== null && typeof preview === 'object' && preview.supported === true
+      const preparing = eligible && model.preparingPreviews.includes(sha)
+
+      let primary
+      if (missing) {
+        primary = h('button', {
+          type: 'button',
+          className: 'dfl-open',
+          'data-dfl-open': sha,
+          'data-dfl-action': 'download',
+          title: 'The bytes are missing from this host',
+          disabled: true,
+          onClick: event => { event.stopPropagation(); event.preventDefault() },
+        }, 'Download')
+      } else if (eligible) {
+        primary = h('button', {
+          type: 'button',
+          className: 'dfl-open',
+          'data-dfl-open': sha,
+          'data-dfl-action': 'preview',
+          'data-dfl-preparing': preparing ? '1' : '0',
+          'aria-busy': preparing ? 'true' : 'false',
+          title: preparing
+            ? `Preparing a temporary copy of ${name} for DSH's built-in viewer`
+            : `Preview ${name} in DSH's built-in viewer (a temporary copy is prepared outside the workspace)`,
+          disabled: preparing,
+          onClick: event => {
+            event.stopPropagation()
+            if (!preparing) handlers.onPreview?.(entry)
+          },
+          onDoubleClick: stop,
+        }, preparing ? 'Preparing…' : 'Preview')
+      } else {
+        primary = h('a', {
+          className: 'dfl-open',
+          href: downloadUrl(sha),
+          download: '',
+          'data-dfl-open': sha,
+          'data-dfl-action': 'download',
+          title: `Download the original ${name}`,
+          onClick: stop,
+          onDoubleClick: stop,
+        }, 'Download')
+      }
+      const fallback = eligible
+        ? h('a', {
+          className: 'dfl-download',
+          href: downloadUrl(sha),
+          download: '',
+          'data-dfl-download': sha,
+          title: `Download the original ${name}`,
+          onClick: stop,
+          onDoubleClick: stop,
+        }, 'Download')
+        : null
+      return h('span', { className: 'dfl-actions' }, primary, fallback)
     }
 
     function emptyState(model) {
@@ -1108,7 +1314,7 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'dfl-toast', role: 'status' }, model.toast)
           : null,
         h('footer', { className: 'dfl-foot' },
-          h('span', null, '“Open” streams the original from the attachment store; “File this” copies one into ',
+          h('span', null, '“Preview” opens a temporary copy in DSH’s built-in viewer; “Download” saves the original; “File this” copies one into ',
             h('code', null, 'library/'), ' to edit.'),
           activeEntry ? h('span', { className: 'dfl-foot-hint' }, 'Enter uses · / searches · Esc clears') : null))
     }
@@ -1156,7 +1362,11 @@ window.__ModuleLoader__.load({
         scope: readScopePreference(sessionId), scopeFallback: null, totalAll: 0, coverage: null, foreignCount: 0,
         importOpen: false, importPath: '', importing: false,
         pendingPins: [], pinsAvailable: true, pinsError: null,
+        preparingPreviews: [],
       })
+      // Live capability: the built-in type may register after this plugin or
+      // be unloaded while the library stays open.
+      const [builtinReady, setBuiltinReady] = useState(() => builtinPreviewAvailable(clientCtx))
       const [width, setWidth] = useState(() => {
         if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth)) return Math.min(1200, window.innerWidth)
         return 768
@@ -1164,6 +1374,30 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null)
       const searchRef = useRef(null)
       const pinBusy = useRef(new Set())
+      const sessionIdRef = useRef(sessionId)
+      sessionIdRef.current = sessionId
+      const previewControllerRef = useRef(null)
+      if (previewControllerRef.current === null) {
+        previewControllerRef.current = createPreviewController({
+          getSessionId: () => sessionIdRef.current,
+          getOpenResource: () => builtinPreviewOpener(sessionIdRef.current),
+          onPrepareChange: (sha, preparing) => setState(current => ({
+            ...current,
+            preparingPreviews: preparing
+              ? (current.preparingPreviews.includes(sha) ? current.preparingPreviews : [...current.preparingPreviews, sha])
+              : current.preparingPreviews.filter(value => value !== sha),
+          })),
+          onError: (_entry, message) => setState(current => notify(current, message)),
+        })
+      }
+
+      useEffect(() => {
+        const registry = clientCtx?.sidebarRightTabs
+        const sync = () => setBuiltinReady(builtinPreviewAvailable(clientCtx))
+        sync()
+        if (registry === null || registry === undefined || typeof registry.subscribe !== 'function') return undefined
+        return registry.subscribe(sync)
+      }, [])
 
       const load = useCallback(async (scopeArg, options = {}) => {
         const asked = scopeArg === 'all' ? 'all' : 'workspace'
@@ -1449,6 +1683,8 @@ window.__ModuleLoader__.load({
         pendingPins: state.pendingPins,
         pinsAvailable: state.pinsAvailable,
         pinsError: state.pinsError,
+        previewAvailable: builtinReady,
+        preparingPreviews: state.preparingPreviews,
         width,
         fullscreen: info.sidebar.fullscreen === true,
         sessionId,
@@ -1524,19 +1760,7 @@ window.__ModuleLoader__.load({
           },
           onUse: entry => { void useEntries([entry]) },
           onTogglePin: entry => { void pinEntry(entry) },
-          onOpen: entry => {
-            if (entry.state === 'missing') {
-              setState(current => notify(current, 'That file is missing from this host.'))
-              return
-            }
-            const url = objectUrl(entry.sha256)
-            try {
-              const opened = window.open(url, '_blank', 'noopener,noreferrer')
-              if (opened === null) setState(current => notify(current, 'Your browser blocked the new tab; allow pop-ups for this page.'))
-            } catch (error) {
-              setState(current => notify(current, `Could not open it: ${error instanceof Error ? error.message : String(error)}`))
-            }
-          },
+          onPreview: entry => { void previewControllerRef.current?.preview(entry) },
         },
       })
 
@@ -1625,10 +1849,13 @@ window.__ModuleLoader__.load({
 .dfl-import{display:flex;align-items:center;gap:6px;min-width:0}
 .dfl-import-input{flex:1 1 auto;min-width:0;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.28));background:var(--dsw-specific-input-major,var(--dsw-alias-surface-2,rgba(127,127,127,.06)));color:inherit;border-radius:7px;padding:5px 8px;font:inherit;font-size:12px;outline:none}
 .dfl-import-input:focus{border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.75))}
-.dfl-actions{display:flex;gap:6px;margin-top:1px}
-.dfl-open{appearance:none;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.26));background:transparent;color:var(--dsw-alias-label-secondary,inherit);border-radius:5px;padding:0 5px;font:inherit;font-size:10.5px;line-height:16px;cursor:pointer;align-self:flex-start}
-.dfl-open:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-label-primary,inherit)}
+.dfl-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:1px}
+.dfl-open,.dfl-download{appearance:none;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2-darkmode-thin,rgba(127,127,127,.26));background:transparent;color:var(--dsw-alias-label-secondary,inherit);border-radius:5px;padding:0 5px;font:inherit;font-size:10.5px;line-height:16px;cursor:pointer;align-self:flex-start;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+.dfl-open:hover,.dfl-download:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-label-primary,inherit)}
 .dfl-open[disabled]{opacity:.45;cursor:default}
+.dfl-open[data-dfl-action="preview"]{border-color:var(--dsw-alias-border-accent,rgba(99,132,255,.55));color:var(--dsw-alias-label-primary,inherit)}
+.dfl-open[data-dfl-preparing="1"]{cursor:progress;opacity:.75}
+.dfl-download{color:var(--dsw-alias-label-tertiary,inherit)}
 .dfl-coverage{margin:0;color:var(--dsw-alias-label-tertiary,inherit);font-size:11px;line-height:1.5}
 .dfl-refreshing{color:var(--dsw-alias-label-tertiary,inherit);font-size:11px}
 .dfl-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;min-height:100%;max-width:430px;margin:0 auto;padding:28px 20px;box-sizing:border-box}
@@ -1719,6 +1946,14 @@ window.__ModuleLoader__.load({
       indexQuery,
       coverageText,
       objectUrl,
+      downloadUrl,
+      builtinPreviewAvailable,
+      builtinPreviewOpener,
+      createPreviewController,
+      previewFailureText,
+      previewStatusMessage,
+      BUILTIN_PREVIEW_KIND,
+      BUILTIN_PREVIEW_ID,
       pdfjsAssetUrl,
       renderPdfThumbnail,
       createPdfThumbnailLoader,

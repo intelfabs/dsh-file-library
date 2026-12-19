@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { createLibrary } from './lib/library.js'
 import { createFiler } from './lib/filing.js'
 import { createPinStore } from './lib/pins.js'
+import { createPreviewManager } from './lib/previews.js'
 import { createRoutes, ROUTE_PREFIX } from './lib/routes.js'
 import { createWorkspaceResolver } from './lib/sessions.js'
 import { createToolDefinitions } from './lib/tools.js'
@@ -32,7 +33,12 @@ export function apply(ctx, config = {}) {
   const filer = createFiler({ home, limits })
   const pins = createPinStore({ home, stateDir })
   const resolveWorkspace = createWorkspaceResolver({ home, library, limits })
-  const routes = createRoutes({ library, filer, pins, resolveWorkspace, cacheDir, limits })
+  const previews = createPreviewManager({ home, cacheDir, limits, lookup: sha => library.get(sha) })
+  const routes = createRoutes({ library, filer, pins, previews, resolveWorkspace, cacheDir, limits })
+
+  // Preview maintenance belongs to the plugin lifetime: one non-blocking
+  // startup sweep, then hourly sweeps. Unloading the plugin stops the timer.
+  ctx.effect(() => previews.startMaintenance(), 'dsh-file-library: preview cache maintenance')
 
   // Never wait on the index during activation: a cache loads immediately and
   // a cold install builds in the background while reads and tools report
@@ -63,6 +69,7 @@ export function apply(ctx, config = {}) {
     library,
     filer,
     pins,
+    previews,
     routes,
   }
 }

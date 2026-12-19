@@ -2,6 +2,28 @@
 
 All notable changes to `dsh-file-library` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- **Preview in DSH's installed document viewer.** Preview is now an asynchronous host preparation followed by a public right-sidebar handoff (`ctx.sidebarRight.openResource(address, { kind: 'text' })`). It opens as a normal right-sidebar tab beside the File library and never calls `window.open`, relies on browser windows or shows pop-up-blocker text. Live registration of the built-in `text` type and the public opener are checked at runtime; when absent or shadowed, eligible rows fall back to Download.
+- **Bounded host preview cache** (`lib/previews.js`, `$DSH_HOME/cache/dsh-file-library/previews/`). Each entry is a separate read-only regular copy plus a private `.meta.json` sidecar, produced by streaming the indexed original into a unique temporary directory, verifying byte count and SHA-256 against the index, and atomically renaming it into place. No hard links, no symlinks, no workspace or attachment-store writes. Metadata records only version, key, digest, bytes, media type, suffix, safe alias, creation time, last Preview request time and expiry.
+- **Eligibility and limits owned by the host.** `/index` rows carry `preview: { supported: true }` or `{ supported: false, reason }` (`missing`, `unsupported-format`, `exceeds-viewer-limit`, `exceeds-cache-limit`). Covered: PDF; PNG/JPEG/GIF/WebP/BMP/ICO; Markdown; plain text/code; CSV/TSV/XLS/XLSX; DOC/DOCX/PPT/PPTX through DSH Office-to-PDF. Host caps: 32 MiB complete-file viewers, 16 MiB spreadsheets, cache cap for paged text, 256 MiB cache payload default. HTML/HTM/SVG, archives, audio/video, unknown binaries, AVIF/TIFF/HEIC, ODT/ODS/RTF and oversized files are Download-only.
+- **Typed `POST /preview`** accepting only `{ sha256, sessionId }`, with `invalid-request`, `invalid-session`, `unknown-session`, `not-indexed`, `missing-bytes`, `unsupported-format`, `too-large`, `cache-unavailable` and `io-error` failures. It returns the documented `dsh-resource://file/session/<sessionId>/<encoded absolute preview path>` address plus alias and expiry; GET/HEAD are 405 and never prepare or renew. Absolute cache paths stay out of index rows and agent tools.
+- **Forced download form** `/object/<sha>?download=1`: untouched original bytes, original filename, `Content-Disposition: attachment` and `application/octet-stream`, even for normally inline PDFs/images. Ordinary `/object/<sha>` streaming, Range, HEAD, ETag and its inline allowlist are unchanged.
+- **Retention and cleanup policy.** Default TTL is 24 hours from the most recent Preview request; every successful request (including a hit on an expired-but-unswept or already-open entry) advances last-request/expiry without touching payload mtime. Eviction is oldest-last-request-first with no open-tab exemption. One non-blocking sweep starts at plugin activation, then hourly; unloading stops the timer. Sweeps remove expired entries, abandoned temporaries, orphans and malformed metadata, never follow symlinks/junctions and never leave the `previews/` directory. Locked copies stay accounted for and are retried; a preview that cannot fit after successful deletion is declined clearly rather than overstating the cap. TTL, cap and interval are configurable through `config.limits.previewTtlMs`, `previewMaxBytes`, `previewSweepIntervalMs`.
+- **Fallback controls and tests.** Preview-eligible rows say Preview with a separate Download link beside it; ineligible and over-limit rows say Download only; missing rows stay disabled; per-row Preparing state suppresses duplicate clicks and is restored after success or failure. Failure shows bounded status text while Download/File this remain usable. 32 new offline tests (123 total) cover eligibility, boundaries, aliases/encoding, copy/renewal/rebuild, sweep/eviction/locks, concurrency, typed routes, forced download, lifecycle wiring and the DOM-free client flow. PDF.js cover thumbnails remain on their original `/object` source and browser-memory cache.
+
+### Changed
+
+- `README.md`, `docs/DETAIL.md` and this changelog now describe the indexed original -> disposable cache copy -> ordinary built-in right-sidebar preview flow, the format/size table, the `previews/` cache path, and the accepted retention limitation.
+
+### Verified
+
+- Windows 11 x64, Node 24.14.0 and harness-bundled Node 24.22.3: all 123 offline tests pass on both.
+- Installed DeepSeek Harness 0.3.0-rc.4, isolated `web` profile with the packed build, fresh Edge window driven through computer use on Windows 11: PDF, raster PNG, plain text, Markdown, CSV, XLSX, DOCX and PPTX rendered in their intended built-in right-sidebar viewers without a browser window/pop-up; File library stayed available in the strip; re-requesting PDF Preview kept two tabs, advanced stored last-request/expiry and left payload mtime unchanged (24.00 h TTL). With `previewTtlMs=30000`, `previewMaxBytes=70000`, `previewSweepIntervalMs=1000`: the 2.8 MiB PDF was Download-only, an open PNG copy was swept after TTL and recreated by Preview, a DOCX request evicted the still-open PNG copy, DSH's viewer showed its own missing-file state, and Preview again rebuilt the copy and recovered. Downloading the Download-only archive saved `archive.zip` with original name, 131 bytes and matching SHA-256.
+- The final Desktop live pass ran on Windows 11 x64 against the installed 0.3.0-rc.4 plugin in the already-running window, without a host restart. PDF, raster PNG and JPEG, plain text, JavaScript, Markdown, CSV, XLSX, DOCX and PPTX rendered in their intended built-in right-sidebar viewers beside File library, with no new window or pop-up. Re-requesting PDF Preview revealed the same viewer tab rather than duplicating it, advanced stored `lastRequestedAt`/`expiresAt` by 57.535 s, and kept the cached copy's mtime unchanged. The type and search filters and pin/unpin shelf worked after previewing. Unsupported ZIP and excluded HTML were Download-only; downloading the ZIP preserved its original filename and SHA-256. A damaged PDF surfaced DSH's own `Cannot display PDF: Invalid PDF structure.` state, while the library retained usable Download and enabled File this controls; downloading it also preserved the original filename and SHA-256. A Step 0 probe in the same installed runtime confirmed the bridge outside the workspace, public API error text for an unregistered kind, and Windows EBUSY lock behavior.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
@@ -58,6 +80,7 @@ All notable changes to `dsh-file-library` are documented here. The format follow
 
 - DeepSeek Harness 0.3.0-rc.1 (Windows 11 x64, Node 24.14.0): all 71 offline tests pass; the plugin composes into a 0.3.0 profile with no compatibility warning. No functional code change was required for 0.3.0.
 
+[0.6.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.6.0
 [0.5.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.5.0
 [0.4.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.4.0
 [0.3.0]: https://github.com/intelfabs/dsh-file-library/releases/tag/v0.3.0

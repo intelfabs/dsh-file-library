@@ -20,6 +20,7 @@ function entry(overrides) {
     occurrences: 1,
     filed: false,
     tags: [],
+    preview: { supported: true },
     ...overrides,
   }
 }
@@ -299,21 +300,45 @@ test('the all-files view labels rows from other workspaces', async () => {
   assert.match(html, /No PDF files in this view/)
   assert.match(html, /not stored as an attachment/)
 })
-test('the Open action points at /object/<sha> and never files anything', async () => {
+test('a preview-eligible row says Preview beside a forced-download link, while an ineligible row says Download', async () => {
   const api = await loadClient()
   const sha = 'd'.repeat(64)
   assert.equal(api.__internals.objectUrl(sha), `/plugins/dsh-file-library/object/${sha}`)
+  assert.equal(api.__internals.downloadUrl(sha), `/plugins/dsh-file-library/object/${sha}?download=1`)
   const pdf = entry({ sha256: sha })
   const html = serialize(api.__internals.buildView(api.__internals.buildModel({
-    entries: [pdf], width: 900, now: NOW,
+    entries: [pdf], width: 900, now: NOW, previewAvailable: true,
   })))
-  assert.match(html, new RegExp(`data-dfl-open="${sha}"`))
+  assert.match(html, new RegExp(`<button type="button" class="dfl-open" data-dfl-open="${sha}" data-dfl-action="preview"`))
   assert.match(html, />Preview</)
-  assert.match(html, /“Open” streams the original from the attachment store/)
-  const doc = serialize(api.__internals.buildView(api.__internals.buildModel({
-    entries: [entry({ sha256: 'e'.repeat(64), name: 'notes.docx', kind: 'doc', ext: 'docx' })], width: 900, now: NOW,
-  })))
-  assert.match(doc, />Open</)
+  assert.match(html, new RegExp(`<a class="dfl-download" href="/plugins/dsh-file-library/object/${sha}\\?download=1" download="" data-dfl-download="${sha}"`))
+  assert.match(html, />Download</)
+  assert.match(html, /temporary copy is prepared outside the workspace/)
+  assert.match(html, /“Preview” opens a temporary copy in DSH’s built-in viewer; “Download” saves the original/)
+  assert.doesNotMatch(html, /“Open”|>Open<|new tab|pop-up|popup/i)
+
+  // Office, text and spreadsheet rows are Preview-capable only when the host says so.
+  for (const sample of [
+    entry({ sha256: 'e'.repeat(64), name: 'notes.docx', kind: 'doc', ext: 'docx' }),
+    entry({ sha256: '1'.repeat(64), name: 'sheet.xlsx', kind: 'xlsx', ext: 'xlsx' }),
+    entry({ sha256: '2'.repeat(64), name: 'readme.md', kind: 'doc', ext: 'md' }),
+  ]) {
+    const markup = serialize(api.__internals.buildView(api.__internals.buildModel({
+      entries: [sample], width: 900, now: NOW, previewAvailable: true,
+    })))
+    assert.match(markup, /data-dfl-action="preview"[^>]*>Preview</)
+  }
+
+  // Unsupported and oversized rows: Download only, pointing at the forced form.
+  for (const reason of ['unsupported-format', 'exceeds-viewer-limit', 'exceeds-cache-limit']) {
+    const sample = entry({ sha256: 'f'.repeat(64), name: 'photo.avif', kind: 'image', ext: 'avif', mediaType: 'image/avif', preview: { supported: false, reason } })
+    const markup = serialize(api.__internals.buildView(api.__internals.buildModel({
+      entries: [sample], width: 900, now: NOW, previewAvailable: true,
+    })))
+    assert.match(markup, /<a class="dfl-open" href="\/plugins\/dsh-file-library\/object\/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\?download=1" download="" data-dfl-open="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" data-dfl-action="download"/)
+    assert.match(markup, />Download</)
+    assert.doesNotMatch(markup, />Preview<|data-dfl-download=|data-dfl-action="preview"/)
+  }
 })
 
 test('a missing row is marked and its Open and Use actions are disabled', async () => {
@@ -627,4 +652,240 @@ test('a stalled PDF render times out, aborts its signal, frees the slot and stay
   assert.equal(h.loader.peek('a').status, 'failed', 'a late result after timeout is ignored')
   assert.equal(h.loader.stats().entries, 1, 'only the successful b thumbnail is cached')
   assert.deepEqual(h.loader.stats(), { entries: 1, bytes: 20, active: 0, queued: 0, failed: 1, shas: ['b'] })
+})
+
+function previewHarness(api, options = {}) {
+  const events = []
+  const errors = []
+  const requests = []
+  const opened = []
+  let pending = null
+  const controller = api.__internals.createPreviewController({
+    getSessionId: () => options.sessionId ?? 'session-current',
+    getOpenResource: options.getOpenResource ?? (() => (address, opts) => { opened.push({ address, options: opts }) }),
+    prepare(sha256, sessionId) {
+      requests.push({ sha256, sessionId })
+      if (pending !== null) return pending
+      if (options.prepareError !== undefined) return Promise.reject(options.prepareError)
+      if (options.prepare !== undefined) return options.prepare(sha256, sessionId)
+      return Promise.resolve({ ok: true, address: `dsh-resource://file/session/${sessionId}/C:/cache/previews/key/Q3%20review.pdf`, alias: 'Q3 review.pdf', expiresAt: '2026-12-20T20:00:00.000Z' })
+    },
+    onPrepareChange: (sha, busy) => events.push({ sha, busy }),
+    onError: (target, message) => errors.push({ target, message }),
+  })
+  return { controller, events, errors, requests, opened, setPending: value => { pending = value } }
+}
+
+test('clicking Preview never calls window.open: it prepares then opens the returned address as the built-in text type for the current session', async () => {
+  const api = await loadClient()
+  const h = previewHarness(api)
+  const pdf = entry({})
+  let windowOpenCalls = 0
+  const previousWindow = globalThis.window
+  globalThis.window = { open() { windowOpenCalls += 1; throw new Error('window.open must not be called') } }
+  try {
+    const result = await h.controller.preview(pdf)
+    assert.equal(result.ok, true)
+    assert.equal(windowOpenCalls, 0)
+    assert.equal(h.requests.length, 1)
+    assert.deepEqual(h.requests[0], { sha256: pdf.sha256, sessionId: 'session-current' })
+    assert.equal(h.opened.length, 1)
+    assert.equal(h.opened[0].address, 'dsh-resource://file/session/session-current/C:/cache/previews/key/Q3%20review.pdf')
+    assert.deepEqual(h.opened[0].options, { kind: 'text' })
+    assert.deepEqual(h.events, [{ sha: pdf.sha256, busy: true }, { sha: pdf.sha256, busy: false }])
+    assert.equal(h.errors.length, 0)
+    assert.equal(h.controller.isPreparing(pdf.sha256), false)
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /window\.open\s*\(/)
+  assert.doesNotMatch(source, /blocked the new tab|allow pop-ups|new tab|pop-up/i)
+  assert.doesNotMatch(source, /target\s*:\s*['"]_blank['"]|_blank['"],\s*['"]noopener/)
+})
+
+test('repeated clicks while preparing are suppressed and only one preparation and handoff happen', async () => {
+  const api = await loadClient()
+  const pending = deferred()
+  const h = previewHarness(api)
+  h.setPending(pending.promise)
+  const pdf = entry({})
+  const first = h.controller.preview(pdf)
+  const second = h.controller.preview(pdf)
+  const third = h.controller.preview(pdf)
+  assert.deepEqual(await second, { ok: false, skipped: true })
+  assert.deepEqual(await third, { ok: false, skipped: true })
+  assert.equal(h.requests.length, 1, 'suppressed clicks do not start another POST')
+  assert.equal(h.controller.isPreparing(pdf.sha256), true)
+  assert.deepEqual(h.events, [{ sha: pdf.sha256, busy: true }])
+  pending.resolve({ ok: true, address: 'dsh-resource://file/session/session-current/C:/cache/previews/key/Q3%20review.pdf', alias: 'Q3 review.pdf' })
+  const result = await first
+  assert.equal(result.ok, true)
+  assert.equal(h.opened.length, 1)
+  assert.deepEqual(h.events, [{ sha: pdf.sha256, busy: true }, { sha: pdf.sha256, busy: false }])
+  assert.equal(h.controller.isPreparing(pdf.sha256), false)
+
+  // After settlement the same row can be requested again.
+  h.setPending(null)
+  const again = await h.controller.preview(pdf)
+  assert.equal(again.ok, true)
+  assert.equal(h.requests.length, 2)
+  assert.equal(h.opened.length, 2)
+})
+
+test('a host failure produces a concise status, clears preparing, and leaves Download and File this usable', async () => {
+  const api = await loadClient()
+  for (const [error, expected] of [
+    [Object.assign(new Error('The original bytes are missing from this host.'), { status: 404, code: 'missing-bytes' }), /Could not preview Q3 review\.pdf: the original bytes are missing or changed\. You can still download the original\./],
+    [Object.assign(new Error('This format is not supported by the built-in preview.'), { status: 415, code: 'unsupported-format' }), /this format is not supported by the built-in preview/],
+    [Object.assign(new Error('the file is too large'), { status: 413, code: 'too-large' }), /the file is too large to preview/],
+    [Object.assign(new Error('server exploded at C:\\secret\\path'), { status: 500 }), /server exploded at C:\\secret\\path/],
+    [new Error('fetch failed'), /fetch failed/],
+  ]) {
+    const h = previewHarness(api, { prepareError: error })
+    const pdf = entry({})
+    const result = await h.controller.preview(pdf)
+    assert.equal(result.ok, false)
+    assert.equal(h.opened.length, 0)
+    assert.equal(h.controller.isPreparing(pdf.sha256), false)
+    assert.equal(h.errors.length, 1)
+    assert.match(h.errors[0].message, expected)
+    assert.ok(h.errors[0].message.length < 260, 'status text stays bounded')
+    assert.deepEqual(h.events, [{ sha: pdf.sha256, busy: true }, { sha: pdf.sha256, busy: false }])
+    // The row state is unchanged: Preview/Download and selection actions still render.
+    const model = api.__internals.buildModel({
+      entries: [pdf], selected: [pdf.sha256], toast: h.errors[0].message, width: 900, now: NOW, previewAvailable: true,
+    })
+    const html = serialize(api.__internals.buildView(model))
+    assert.match(html, new RegExp(`data-dfl-download="${pdf.sha256}"`))
+    assert.match(html, /href="\/plugins\/dsh-file-library\/object\/[a-f0-9]{64}\?download=1"/)
+    assert.match(html, />File this</)
+    assert.match(html, />Use in chat</)
+    assert.match(html, />Preview</)
+    assert.match(html, /Could not preview Q3 review\.pdf/)
+  }
+})
+
+test('the preparing state disables only that row’s Preview control and restores it after settlement', async () => {
+  const api = await loadClient()
+  const pdf = entry({})
+  const other = entry({ sha256: '9'.repeat(64), name: 'other.pdf' })
+  const model = api.__internals.buildModel({
+    entries: [pdf, other], width: 900, now: NOW, previewAvailable: true, preparingPreviews: [pdf.sha256],
+  })
+  const html = serialize(api.__internals.buildView(model))
+  assert.match(html, new RegExp(`data-dfl-open="${pdf.sha256}" data-dfl-action="preview" data-dfl-preparing="1" aria-busy="true"[^>]*disabled`))
+  assert.match(html, />Preparing…</)
+  assert.match(html, new RegExp(`data-dfl-download="${pdf.sha256}"`), 'Download stays available while preparing')
+  assert.match(html, new RegExp(`<button type="button" class="dfl-open" data-dfl-open="${other.sha256}" data-dfl-action="preview" data-dfl-preparing="0" aria-busy="false"[^>]*>Preview</button>`))
+})
+
+test('missing rows stay disabled, and removing the built-in text type removes the Preview affordance', async () => {
+  const api = await loadClient()
+  const sha = 'f'.repeat(64)
+  const gone = entry({ sha256: sha, state: 'missing', preview: { supported: false, reason: 'missing' } })
+  const missingHtml = serialize(api.__internals.buildView(api.__internals.buildModel({
+    entries: [gone], width: 900, now: NOW, previewAvailable: true,
+  })))
+  assert.match(missingHtml, /data-dfl-state="missing"/)
+  assert.match(missingHtml, /Missing · bytes are gone/)
+  assert.match(missingHtml, /<button type="button" class="dfl-open" data-dfl-open="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" data-dfl-action="download" title="The bytes are missing from this host" disabled>Download<\/button>/)
+  assert.doesNotMatch(missingHtml, /href="\/plugins\/dsh-file-library\/object\//, 'a missing row offers no download link')
+  assert.doesNotMatch(missingHtml, /data-dfl-download=|data-dfl-action="preview"/)
+
+  // Built-in text type unregistered/unavailable: eligible rows become Download only.
+  const pdf = entry({})
+  const noType = serialize(api.__internals.buildView(api.__internals.buildModel({
+    entries: [pdf], width: 900, now: NOW, previewAvailable: false,
+  })))
+  assert.doesNotMatch(noType, />Preview<|data-dfl-action="preview"|data-dfl-download=/)
+  assert.match(noType, /<a class="dfl-open" href="\/plugins\/dsh-file-library\/object\/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\?download=1" download="" data-dfl-open="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-dfl-action="download"/)
+  assert.match(noType, />Download</)
+})
+
+test('capability detection requires the installed built-in text type and a public right-sidebar opener', async () => {
+  const api = await loadClient()
+  const detect = api.__internals.builtinPreviewAvailable
+  const builtin = { id: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview', kind: 'text', priority: 'fallback' }
+  const base = () => ({ sidebarRightTabs: { get: kind => kind === 'text' ? builtin : undefined }, sidebarRight: { openResource() {} } })
+  assert.equal(detect(base()), true)
+  assert.equal(detect({ sidebarRightTabs: { get: () => undefined }, sidebarRight: { openResource() {} } }), false, 'type absent')
+  assert.equal(detect({ sidebarRightTabs: { get: () => ({ id: 'someone/else', kind: 'text', priority: 'extension' }) }, sidebarRight: { openResource() {} } }), false, 'foreign type shadows text')
+  assert.equal(detect({ sidebarRightTabs: { get: () => builtin }, sidebarRight: {} }), false, 'no public opener')
+  assert.equal(detect({ sidebarRightTabs: {}, sidebarRight: {} }), false)
+  assert.equal(detect({ sidebarRightTabs: { get() { throw new Error('gone') } }, sidebarRight: { openResource() {} } }), false)
+  assert.equal(detect(undefined), false)
+
+  // The controller checks availability before and after the await.
+  const h = previewHarness(api, { getOpenResource: () => undefined })
+  const result = await h.controller.preview(entry({}))
+  assert.equal(result.ok, false)
+  assert.equal(h.requests.length, 0, 'no host work when the viewer is unavailable')
+  assert.match(h.errors[0].message, /the built-in preview is unavailable in this DSH version/)
+
+  let available = true
+  const later = deferred()
+  const h2 = previewHarness(api, { getOpenResource: () => available ? (address, opts) => { h2.opened.push({ address, options: opts }) } : undefined })
+  h2.setPending(later.promise)
+  const first = h2.controller.preview(entry({}))
+  assert.equal(h2.requests.length, 1)
+  // The built-in type disappears while the host is preparing the copy.
+  available = false
+  later.resolve({ ok: true, address: 'dsh-resource://file/session/session-current/C:/cache/previews/key/Q3%20review.pdf' })
+  const lateResult = await first
+  assert.equal(lateResult.ok, false)
+  assert.equal(h2.opened.length, 0, 'no handoff after the type was removed')
+  assert.match(h2.errors[0].message, /the built-in preview is unavailable in this DSH version/)
+  assert.equal(h2.controller.isPreparing('a'.repeat(64)), false)
+})
+
+test('a session switch during preparation fails gracefully instead of opening in another session', async () => {
+  const api = await loadClient()
+  const pending = deferred()
+  const h = previewHarness(api, {
+    getOpenResource: () => (address, options) => {
+      if (h.sessionId !== 'session-current') throw Object.assign(new Error('moved'), { code: 'session-changed' })
+      h.opened.push({ address, options })
+    },
+  })
+  h.sessionId = 'session-current'
+  h.setPending(pending.promise)
+  const first = h.controller.preview(entry({}))
+  h.sessionId = 'session-other'
+  pending.resolve({ ok: true, address: 'dsh-resource://file/session/session-current/C:/cache/previews/key/Q3%20review.pdf' })
+  const result = await first
+  assert.equal(result.ok, false)
+  assert.equal(h.opened.length, 0)
+  assert.match(h.errors[0].message, /no longer on screen; open the library again and retry/)
+  assert.equal(h.controller.isPreparing('a'.repeat(64)), false)
+})
+
+test('the public opener refuses to open on a different mounted session and passes the explicit built-in kind', async () => {
+  const api = await loadClient()
+  let mounted = 'session-current'
+  const opened = []
+  const fakeCtx = {
+    effect: fn => fn(),
+    sidebarRightTabs: {
+      get: () => ({ id: api.__internals.BUILTIN_PREVIEW_ID, kind: 'text' }),
+      register: () => () => undefined,
+      subscribe: () => () => undefined,
+    },
+    sidebarRight: {
+      mounted: { getSnapshot: () => mounted },
+      openResource: (address, options) => opened.push({ address, options }),
+    },
+    slots: { inject: (_name, fn) => fn(), register: () => () => undefined },
+    sessions: { scope: () => undefined },
+    conversation: { input: { for: () => ({ state: { getSnapshot: () => ({ draft: '', draftRev: 1 }) } }) } },
+  }
+  api.apply(fakeCtx)
+  const opener = api.__internals.builtinPreviewOpener('session-current')
+  assert.equal(typeof opener, 'function')
+  opener('dsh-resource://file/session/session-current/C:/cache/previews/key/a.pdf', { kind: 'text' })
+  assert.deepEqual(opened, [{ address: 'dsh-resource://file/session/session-current/C:/cache/previews/key/a.pdf', options: { kind: 'text' } }])
+  mounted = 'session-other'
+  assert.throws(() => opener('dsh-resource://file/session/session-current/C:/cache/previews/key/a.pdf', { kind: 'text' }), error => error.code === 'session-changed')
+  assert.equal(opened.length, 1)
 })
