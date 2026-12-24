@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-file-library` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Verified
+
+- **DeepSeek Harness 0.3.0-rc.5** (Windows 11 x64, 2026-12-24): the packed 0.6.0 build installs into an isolated `web` profile with no compatibility warning, and all 123 offline tests pass on both Node 24.14.0 and the harness-bundled Node 24.22.3. A read-only host scan of 1,039 real session logs in the rc.5 home decoded the current v4 format and indexed 152 image attachments with zero missing objects. A clean Chromium 161 live pass in the isolated rc.5 host passed **36/36 checks**: workspace scoping for 10 fixture attachments, the 480×360 PDF.js cover thumbnail, durable pin persistence and search, built-in Preview for PDF, PNG, TXT, Markdown, CSV, XLSX, DOCX and PPTX, repeated PDF Preview reusing one tab and renewing stored request/expiry without touching the payload mtime, Download-only ZIP and HTML with exact original bytes, and Use in chat filing an identical copy before inserting its `@library` reference into the composer. No plugin code changes were required for 0.3.0-rc.5.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
