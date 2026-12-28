@@ -8,6 +8,20 @@ All notable changes to `dsh-file-library` are documented here. The format follow
 
 - **DeepSeek Harness 0.3.0-rc.5** (Windows 11 x64, 2026-12-24): the packed 0.6.0 build installs into an isolated `web` profile with no compatibility warning, and all 123 offline tests pass on both Node 24.14.0 and the harness-bundled Node 24.22.3. A read-only host scan of 1,039 real session logs in the rc.5 home decoded the current v4 format and indexed 152 image attachments with zero missing objects. A clean Chromium 161 live pass in the isolated rc.5 host passed **36/36 checks**: workspace scoping for 10 fixture attachments, the 480×360 PDF.js cover thumbnail, durable pin persistence and search, built-in Preview for PDF, PNG, TXT, Markdown, CSV, XLSX, DOCX and PPTX, repeated PDF Preview reusing one tab and renewing stored request/expiry without touching the payload mtime, Download-only ZIP and HTML with exact original bytes, and Use in chat filing an identical copy before inserting its `@library` reference into the composer. No plugin code changes were required for 0.3.0-rc.5.
 
+## [0.6.1] - 2026-12-28
+
+### Changed
+
+- `engines.dsh` now covers the DeepSeek Harness 0.4 line as well: `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`. No plugin code changed; this release is the compatibility declaration for 0.4.0-rc.1.
+
+### Verified
+
+- Windows 11 x64, Node 24.14.0 and harness-bundled Node 24.22.3: all 123 offline tests pass on both.
+- DeepSeek Harness 0.4.0-rc.1 (host protocol v5, Node 24.22.3): the host's `evaluatePluginCompatibility` reports `compatible` for 0.3.0-rc.5, 0.4.0-rc.1, 0.4.0 and 0.4.1, and still rejects 0.5.0-0; an isolated `dsh plugin add` of the packed build succeeds with no version exemption, whereas the previous range was rejected and rolled back.
+- Host API audit on 0.4.0-rc.1: unchanged `webServer.register({ kind: 'prefix' })` and `tools.register` contracts, all five client injects (`slots`, `sidebarRightTabs`, `sidebarRight`, `sessions`, `conversation`), the `sidebar.right.pane.tab` slot, `sidebarRightTabs.get('text')` with built-in id `@deepseek-ai/dsh-client-ui-sidebar-documentpreview`, and `sidebarRight.openResource` / `mounted.getSnapshot()`. Activation under runtime Cordis 4.3.0 registered one prefix route and the three agent tools.
+- Read-only index scan of the real 0.4.0-rc.1 home decoded 1,110/1,110 v4 session logs (232,563 frames, 370 attachment records, 172 unique objects, 0 missing objects, 0 warnings).
+- The 0.6.0 code-identical packed build was installed into the Desktop profile via the app's plugin manager for live GUI testing; full 0.4.0-rc.1 sidebar/preview acceptance remains to be confirmed in the running app.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
