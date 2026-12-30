@@ -8,6 +8,19 @@ All notable changes to `dsh-file-library` are documented here. The format follow
 
 - **DeepSeek Harness 0.3.0-rc.5** (Windows 11 x64, 2026-12-24): the packed 0.6.0 build installs into an isolated `web` profile with no compatibility warning, and all 123 offline tests pass on both Node 24.14.0 and the harness-bundled Node 24.22.3. A read-only host scan of 1,039 real session logs in the rc.5 home decoded the current v4 format and indexed 152 image attachments with zero missing objects. A clean Chromium 161 live pass in the isolated rc.5 host passed **36/36 checks**: workspace scoping for 10 fixture attachments, the 480×360 PDF.js cover thumbnail, durable pin persistence and search, built-in Preview for PDF, PNG, TXT, Markdown, CSV, XLSX, DOCX and PPTX, repeated PDF Preview reusing one tab and renewing stored request/expiry without touching the payload mtime, Download-only ZIP and HTML with exact original bytes, and Use in chat filing an identical copy before inserting its `@library` reference into the composer. No plugin code changes were required for 0.3.0-rc.5.
 
+## [0.6.2] - 2026-12-30
+
+### Fixed
+
+- **Agent tool registration on DeepSeek Harness 0.4.0-rc.2.** DSH 0.4 validates registered tool definitions against its raw JSON Schema subset. The previous `output.schema: { type: 'json' }` is rejected (`type` must be a standard JSON Schema type), and the `minimum`/`maximum` keywords on `library_list.limit` and `library_read.maxBytes` are rejected too. All three tools now declare `{ type: 'object' }` outputs, and numeric bounds stay in their descriptions while the execute functions continue to clamp arguments.
+- Added a regression test asserting that every agent tool's parameter and output schema stays inside the DSH 0.4 raw JSON Schema subset.
+
+### Verified
+
+- DeepSeek Harness 0.4.0-rc.2 on Windows 11 x64: the installed `ToolsService.register()` accepts `library_list`, `library_read` and `library_use`; the packed 0.6.2 build installs into an isolated `web` profile with no compatibility warning; all **124** offline tests pass on Node 24.14.0 and the harness-bundled Node 24.22.3.
+- Clean Chromium live pass in an isolated 0.4.0-rc.2 host: **36/36 checks** covering workspace scope, PDF.js cover thumbnail, pin persistence and search, built-in Preview for PDF, PNG, TXT, Markdown, CSV, XLSX, DOCX and PPTX, repeated PDF Preview tab reuse and TTL renewal without touching payload mtime, Download-only ZIP/HTML with exact original bytes, and Use in chat filing plus composer insertion.
+- The sidebar, `__ModuleLoader__` client contract, `webServer.register({ kind: 'prefix' })`, built-in preview handoff and v4 attachment/session formats required no changes for 0.4.0-rc.2.
+
 ## [0.6.1] - 2026-12-28
 
 ### Changed
